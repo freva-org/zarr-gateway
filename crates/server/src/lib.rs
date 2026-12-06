@@ -11,7 +11,10 @@
 //! POST /api/links?token=...                      create a signed link
 //! POST /api/aggregates?token=...                 join many files into one store
 //! GET  /api/aggregates/{id}?token=...            how the join is going
-//! GET  /a/{token}/{profile}/{id}.zarr/{key}      Zarr v2 keys of a joined store
+//! POST /api/computed?token=...                   means over time or area
+//! GET  /api/computed/{id}?token=...              how the computation is going
+//! GET  /api/computed/offer?token=...&path=...    what a file or store offers for that
+//! GET  /a/{token}/{profile}/{id}.zarr/{key}      Zarr v2 keys of a joined or computed store
 //! GET  /healthz
 //! GET /openapi.json                              this API as OpenAPI 3.1
 //! GET /docs                                      the same, rendered
@@ -49,6 +52,7 @@ use tower_http::trace::TraceLayer;
 use zarr_gateway_core::Profile;
 use zarr_gateway_core::zarr_v2::encode_chunk;
 use zarr_gateway_formats::Allow;
+use zarr_gateway_formats::compute;
 
 pub use aggregates::AggregateSettings;
 use aggregates::{Aggregates, Status};
@@ -77,12 +81,16 @@ and signed links open single files for anyone until they expire.",
         create_aggregate,
         preview_patterns,
         aggregate_status,
+        create_computed,
+        computed_status,
+        computed_offer,
         portal_page,
         healthz
     ),
     tags(
         (name = "zarr", description = "Zarr v2 stores, one per file"),
         (name = "aggregates", description = "Many files joined into one store"),
+        (name = "computed", description = "Means over time and area of a joined store or a file, stored as a store of their own"),
         (name = "links", description = "Signed links that open one file or aggregate for anyone until they expire"),
         (name = "portal", description = "Pages for people"),
     )
@@ -479,6 +487,9 @@ pub fn router(config: Config) -> anyhow::Result<Router> {
         .route("/api/aggregates", post(create_aggregate))
         .route("/api/patterns", post(preview_patterns))
         .route("/api/aggregates/{id}", get(aggregate_status))
+        .route("/api/computed", post(create_computed))
+        .route("/api/computed/offer", get(computed_offer))
+        .route("/api/computed/{id}", get(computed_status))
         .layer(cors)
         .layer(TraceLayer::new_for_http().make_span_with(RequestSpan))
         .with_state(state))
@@ -916,7 +927,8 @@ struct LinkRequest {
     #[serde(default)]
     #[schema(example = "/work/bb1234/run1/tas.nc")]
     path: Option<String>,
-    /// Id of a built aggregate, as returned by `POST /api/aggregates`.
+    /// Id of a built aggregate or computed dataset, as returned by
+    /// `POST /api/aggregates` or `POST /api/computed`.
     #[serde(default)]
     aggregate: Option<String>,
     /// Days the link stays valid; `-1` for never. Default: the gateway's
@@ -1221,6 +1233,11 @@ struct AggregateStatus {
     /// Problems found beyond those in `errors`.
     #[serde(skip_serializing_if = "is_zero")]
     more_errors: usize,
+    /// When ready: what it offers for `POST /api/computed`, as
+    /// `GET /api/computed/offer` answers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    compute: Option<Value>,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -1241,14 +1258,17 @@ impl AggregateStatus {
             warnings: Vec::new(),
             errors: Vec::new(),
             more_errors: 0,
+            compute: None,
         };
         match status {
-            Status::Building { read, total } => {
+            Status::Building { read, total, .. } => {
                 s.status = "building".into();
                 s.files = *total;
                 s.files_read = Some(*read);
             }
-            Status::Failed { problems, total } => {
+            Status::Failed {
+                problems, total, ..
+            } => {
                 s.status = "failed".into();
                 s.files = *total;
                 s.more_errors = problems.more;
@@ -1268,6 +1288,7 @@ impl AggregateStatus {
                 s.dims = Some(dims);
                 s.variables = Some(variables);
                 s.warnings = opened.aggregate.warnings.clone();
+                s.compute = serde_json::to_value(compute::offer(&opened.loaded.dataset)).ok();
             }
             Status::Unknown => return None,
         }
@@ -1863,6 +1884,512 @@ async fn aggregate_status(
             dataset_status(&e, StatusCode::INTERNAL_SERVER_ERROR),
             e.to_string(),
         ),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// Means over time or area to compute.
+#[derive(Deserialize, utoipa::ToSchema)]
+struct ComputedRequest {
+    /// Id of a built aggregate (or computed dataset); or give `path`.
+    #[serde(default)]
+    aggregate: Option<String>,
+    /// Absolute path of a file; or give `aggregate`.
+    #[serde(default)]
+    #[schema(example = "/work/bb1234/run1/tas.nc")]
+    path: Option<String>,
+    /// The variables to compute.
+    #[schema(example = json!(["tas", "pr"]))]
+    variables: Vec<String>,
+    /// A mean over time per `all` (the whole range), `year`, `season`
+    /// (DJF, MAM, JJA, SON), `month` or `day`; left out: none.
+    #[serde(default)]
+    #[schema(example = "month")]
+    time: Option<String>,
+    /// With `time` `month` or `season`: all years together (12 or 4 steps).
+    #[serde(default)]
+    climatology: bool,
+    /// A mean over the horizontal, weighted by cell area.
+    #[serde(default)]
+    area: bool,
+    /// First and last period to use: `1991`, `1991-06` or `1991-06-15`
+    /// (whole years, months or days); `null` leaves that end open.
+    #[serde(default)]
+    #[schema(example = json!(["1991", "2020"]))]
+    range: Option<Vec<Option<String>>>,
+    /// Only `mean` for now.
+    #[serde(default)]
+    stat: Option<String>,
+}
+
+/// Where a computation stands.
+#[derive(Serialize, utoipa::ToSchema)]
+struct ComputedStatus {
+    #[schema(example = "8b1f0e6a3c2d4e5f6a7b8c9d0e1f2a3b")]
+    id: String,
+    /// `computing`, `ready` or `failed`.
+    status: String,
+    /// The store's name in `/a/{token}/{profile}/{store}`. Or make a signed
+    /// link: `POST /api/links` with `aggregate` set to the id.
+    store: String,
+    /// Where to ask how it is going (add `?token=`).
+    status_url: String,
+    /// What is computed, in words.
+    #[schema(example = "mean over time per month, 1991-01-01 to 2020-12-31")]
+    description: String,
+    /// While computing: time steps to read, in all variables.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    steps: Option<usize>,
+    /// While computing: time steps read so far.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    steps_read: Option<usize>,
+    /// When ready: the size of each dimension.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dims: Option<std::collections::BTreeMap<String, u64>>,
+    /// When ready: the variables computed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    variables: Option<Vec<String>>,
+    /// When ready: the dates of the result's time steps (its time values
+    /// in its calendar), if it has a time axis.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    dates: Vec<String>,
+    /// For a climatology: the name of each step, `Jan` or `DJF`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    labels: Vec<String>,
+    /// Periods with incomplete data, steps of different lengths, and the like.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
+    /// When failed: why.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    errors: Vec<FileProblem>,
+}
+
+impl ComputedStatus {
+    /// `None` for unknown ids, and for aggregates that were not computed.
+    fn new(id: &str, status: &Status) -> Option<Self> {
+        let mut s = ComputedStatus {
+            id: id.to_string(),
+            status: String::new(),
+            store: format!("{id}.zarr"),
+            status_url: format!("/api/computed/{id}"),
+            description: String::new(),
+            steps: None,
+            steps_read: None,
+            dims: None,
+            variables: None,
+            dates: Vec::new(),
+            labels: Vec::new(),
+            warnings: Vec::new(),
+            errors: Vec::new(),
+        };
+        match status {
+            Status::Building { read, total, what } => {
+                s.status = "computing".into();
+                s.description = what.clone()?;
+                s.steps = Some(*total);
+                s.steps_read = Some(*read);
+            }
+            Status::Failed { problems, what, .. } => {
+                s.status = "failed".into();
+                s.description = what.clone()?;
+                s.errors = problems
+                    .list
+                    .iter()
+                    .map(|p| FileProblem {
+                        file: p.file.as_ref().map(|f| f.display().to_string()),
+                        reason: p.reason.clone(),
+                    })
+                    .collect();
+            }
+            Status::Ready(opened) => {
+                let computed = opened.aggregate.computed.as_ref()?;
+                s.status = "ready".into();
+                s.description = computed.description.clone();
+                s.dims = Some(opened.summary().0);
+                s.variables = Some(compute::data_variables(&opened.loaded.dataset));
+                s.dates = computed.dates.clone();
+                s.labels = computed.labels.clone();
+                s.warnings = opened.aggregate.warnings.clone();
+            }
+            Status::Unknown => return None,
+        }
+        Some(s)
+    }
+}
+
+/// The input files a computation reads, from the aggregate it reads:
+/// those of the variables in the range of steps, and those coordinates
+/// come from. A computed dataset as input: all of its inputs.
+fn computed_inputs(
+    doc: &zarr_gateway_formats::aggregate::Aggregate,
+    reads: &[(String, Option<std::ops::Range<u64>>)],
+) -> Vec<zarr_gateway_formats::aggregate::InputFile> {
+    use zarr_gateway_formats::aggregate::DataSpec;
+    let mut used = std::collections::BTreeSet::new();
+    for spec in &doc.arrays {
+        match &spec.data {
+            DataSpec::Stored { .. } => return doc.files.clone(),
+            DataSpec::Values { .. } => {}
+            DataSpec::File { file, .. } => {
+                used.insert(*file);
+            }
+            DataSpec::Files { files } => {
+                let Some((_, range)) = reads.iter().find(|(n, _)| *n == spec.name) else {
+                    continue;
+                };
+                for &f in files {
+                    let input = &doc.files[f];
+                    if range
+                        .as_ref()
+                        .is_none_or(|r| input.start < r.end && r.start < input.start + input.steps)
+                    {
+                        used.insert(f);
+                    }
+                }
+            }
+        }
+    }
+    used.into_iter().map(|i| doc.files[i].clone()).collect()
+}
+
+/// What a request computes on: a loaded dataset, how it is named in the
+/// id, its input files, and what to call it.
+type Source = (
+    Arc<cache::Loaded>,
+    String,
+    Option<Arc<aggregates::Opened>>,
+    String,
+);
+
+impl AppState {
+    /// The aggregate or file a computation reads. Blocking.
+    fn compute_source(
+        &self,
+        aggregate: Option<&str>,
+        path: Option<&str>,
+    ) -> Result<Source, (StatusCode, String)> {
+        match (aggregate, path) {
+            (Some(_), Some(_)) => Err((
+                StatusCode::BAD_REQUEST,
+                "give aggregate or path, not both".into(),
+            )),
+            (None, None) => Err((StatusCode::BAD_REQUEST, "give aggregate or path".into())),
+            (Some(id), None) => {
+                let aggregates = self.aggregates.clone().ok_or((
+                    StatusCode::NOT_IMPLEMENTED,
+                    "aggregates are off on this gateway".to_string(),
+                ))?;
+                let missing = || (StatusCode::NOT_FOUND, "no such aggregate".to_string());
+                if !aggregates::is_id(id) {
+                    return Err(missing());
+                }
+                match aggregates.status(id) {
+                    Ok(Status::Ready(opened)) => Ok((
+                        opened.loaded.clone(),
+                        format!("aggregate:{id}"),
+                        Some(opened),
+                        format!("aggregate {id}"),
+                    )),
+                    Ok(Status::Building { .. }) => Err((
+                        StatusCode::CONFLICT,
+                        "the aggregate is still being built".into(),
+                    )),
+                    Ok(_) => Err(missing()),
+                    Err(e) => Err((
+                        dataset_status(&e, StatusCode::INTERNAL_SERVER_ERROR),
+                        e.to_string(),
+                    )),
+                }
+            }
+            (None, Some(path)) => {
+                let file = self.check_file(Path::new(path))?;
+                let loaded = self.cache.get(&file).map_err(|e| {
+                    (
+                        dataset_status(&e, StatusCode::UNPROCESSABLE_ENTITY),
+                        e.to_string(),
+                    )
+                })?;
+                Ok((
+                    loaded,
+                    format!("file:{}", file.display()),
+                    None,
+                    format!("file {}", file.display()),
+                ))
+            }
+        }
+    }
+}
+
+/// Means over time or area of a joined store or a file.
+///
+/// Checks the request against the store's metadata and answers at once
+/// while the data is read in the background, in the same slots as joins
+/// (`aggregates.builds`). Poll the status until it is `ready`; the result is
+/// a store of its own at `/a/{token}/{profile}/{id}.zarr`. The same request
+/// gives the same id: the stored result if no input changed, otherwise a
+/// new computation.
+///
+/// Means over time put steps together per `year`, `season`, `month` or
+/// `day` (or `all`), each period on its own, or with `climatology` every
+/// year's month or season together; each step counts by its length from
+/// the time bounds. Means over area weight each cell by its area: from a
+/// `cell_measures` variable, from one-dimensional latitude and longitude
+/// (rotated or not), or equally on HEALPix. Missing values are left out.
+#[utoipa::path(
+    post,
+    path = "/api/computed",
+    tag = "computed",
+    params(("token" = String, Query, description = "Access token; `-` when started with `--no-token`")),
+    request_body = ComputedRequest,
+    responses(
+        (status = 201, description = "A computation started; `Location` is the status URL", body = ComputedStatus),
+        (status = 200, description = "Already computed from unchanged inputs, or being computed", body = ComputedStatus),
+        (status = 400, description = "The request does not fit the data; `errors` lists why"),
+        (status = 401, description = "Missing or wrong token"),
+        (status = 403, description = "The file is not under a served directory"),
+        (status = 404, description = "No such aggregate or file"),
+        (status = 409, description = "The aggregate is still being built"),
+        (status = 413, description = "Reads more than `aggregates.compute_max_gb`"),
+        (status = 501, description = "Aggregates are off: computed datasets are stored with them"),
+    )
+)]
+async fn create_computed(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+    axum::Json(request): axum::Json<ComputedRequest>,
+) -> Response {
+    if !state.token_ok(query.get("token").map(String::as_str)) {
+        return unauthorized();
+    }
+    let Some(aggregates) = state.aggregates.clone() else {
+        return aggregates_off();
+    };
+    if request.stat.as_deref().is_some_and(|s| s != "mean") {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "only `mean` can be computed for now",
+        );
+    }
+    let time = match request.time.as_deref() {
+        None => None,
+        Some(t) => match serde_json::from_value::<compute::Per>(Value::from(t)) {
+            Ok(per) => Some(per),
+            Err(_) => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    format!("time must be all, year, season, month or day, not {t:?}"),
+                );
+            }
+        },
+    };
+    let range = match request.range {
+        None => None,
+        Some(r) if r.len() == 2 => {
+            let r = [r[0].clone(), r[1].clone()];
+            r.iter().any(Option::is_some).then_some(r)
+        }
+        Some(_) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "range must be [first, last], either may be null",
+            );
+        }
+    };
+    let mut variables = request.variables.clone();
+    variables.sort();
+    variables.dedup();
+    let wanted = compute::Request {
+        variables,
+        time,
+        climatology: request.climatology,
+        area: request.area,
+        range,
+    };
+    let runtime = tokio::runtime::Handle::current();
+    let state2 = state.clone();
+    let result =
+        tokio::task::spawn_blocking(move || -> Result<(String, bool, Status), Box<Response>> {
+            let (loaded, key, opened, source) = state2
+                .compute_source(request.aggregate.as_deref(), request.path.as_deref())
+                .map_err(|(status, msg)| Box::new(error(status, msg)))?;
+            let plan = compute::plan(&loaded.dataset, &wanted).map_err(|problems| {
+                let errors = problems
+                    .into_iter()
+                    .map(|reason| FileProblem { file: None, reason })
+                    .collect();
+                Box::new(reject((
+                    StatusCode::BAD_REQUEST,
+                    "this cannot be computed".into(),
+                    errors,
+                )))
+            })?;
+            if let Some(limit) = aggregates.compute_limit()
+                && plan.bytes > limit
+            {
+                return Err(Box::new(error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!(
+                        "this reads {:.1} GB, more than the {:.1} GB this gateway computes at once \
+(aggregates.compute_max_gb); choose a shorter range or fewer variables",
+                        plan.bytes as f64 / 1e9,
+                        limit as f64 / 1e9
+                    ),
+                )));
+            }
+            let files = match &opened {
+                Some(opened) => computed_inputs(&opened.aggregate, &plan.reads()),
+                None => {
+                    let file = request
+                        .path
+                        .as_deref()
+                        .map(PathBuf::from)
+                        .unwrap_or_default();
+                    let file = state2
+                        .check_file(&file)
+                        .map_err(|(s, m)| Box::new(error(s, m)))?;
+                    let at = zarr_gateway_formats::identity_path(&file);
+                    let identity = zarr_gateway_formats::file::FileIdentity::of(&at)
+                        .map_err(|e| Box::new(error(StatusCode::NOT_FOUND, e.to_string())))?;
+                    vec![zarr_gateway_formats::aggregate::InputFile {
+                        path: at,
+                        size: identity.size,
+                        mtime_ns: identity.mtime_ns as i64,
+                        start: 0,
+                        steps: 0,
+                    }]
+                }
+            };
+            let id = aggregates::computed_id(&key, &wanted);
+            let (steps, what) = (plan.steps, plan.description.clone());
+            drop(plan);
+            let started =
+                aggregates.compute(&id, loaded, wanted, files, source, steps, what, &runtime);
+            let status = aggregates.status(&id).map_err(|e| {
+                Box::new(error(
+                    dataset_status(&e, StatusCode::INTERNAL_SERVER_ERROR),
+                    e.to_string(),
+                ))
+            })?;
+            Ok((id, started, status))
+        })
+        .await;
+    let (id, started, status) = match result {
+        Ok(Ok(found)) => found,
+        Ok(Err(response)) => return *response,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let Some(body) = ComputedStatus::new(&id, &status) else {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the computation vanished",
+        );
+    };
+    let code = if started {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    let mut response = (code, axum::Json(body)).into_response();
+    if let Ok(location) = HeaderValue::from_str(&format!("/api/computed/{id}")) {
+        response.headers_mut().insert(header::LOCATION, location);
+    }
+    response
+}
+
+/// How a computation is going.
+#[utoipa::path(
+    get,
+    path = "/api/computed/{id}",
+    tag = "computed",
+    params(
+        ("id" = String, Path, description = "As returned by `POST /api/computed`"),
+        ("token" = String, Query, description = "Access token; `-` when started with `--no-token`"),
+    ),
+    responses(
+        (status = 200, description = "`computing` with `steps_read`, `ready` with dimensions, \
+variables and dates, or `failed` with why", body = ComputedStatus),
+        (status = 401, description = "Missing or wrong token"),
+        (status = 404, description = "No such computed dataset: never asked for, deleted after \
+going unused, or failed before the gateway restarted. Ask for it again."),
+        (status = 409, description = "An input changed since it was computed; ask for it again"),
+        (status = 501, description = "Aggregates are off"),
+    )
+)]
+async fn computed_status(
+    State(state): State<Arc<AppState>>,
+    UrlPath(id): UrlPath<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    if !state.token_ok(query.get("token").map(String::as_str)) {
+        return unauthorized();
+    }
+    let Some(aggregates) = state.aggregates.clone() else {
+        return aggregates_off();
+    };
+    if !aggregates::is_id(&id) {
+        return error(StatusCode::NOT_FOUND, "no such computed dataset");
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        aggregates
+            .status(&id)
+            .map(|status| ComputedStatus::new(&id, &status))
+    })
+    .await;
+    match result {
+        Ok(Ok(Some(body))) => axum::Json(body).into_response(),
+        Ok(Ok(None)) => error(
+            StatusCode::NOT_FOUND,
+            "no such computed dataset; ask for it again",
+        ),
+        Ok(Err(e)) => error(
+            dataset_status(&e, StatusCode::INTERNAL_SERVER_ERROR),
+            e.to_string(),
+        ),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// What a joined store or a file offers for computing.
+///
+/// Its time axis (first and last date, calendar, the usual step) and its
+/// variables, each with whether it has time and where the weights of a
+/// mean over area would come from, or why there are none. Reads the
+/// metadata and the time coordinate only.
+#[utoipa::path(
+    get,
+    path = "/api/computed/offer",
+    tag = "computed",
+    params(
+        ("token" = String, Query, description = "Access token; `-` when started with `--no-token`"),
+        ("aggregate" = Option<String>, Query, description = "Id of a joined or computed store"),
+        ("path" = Option<String>, Query, description = "Or the absolute path of a file"),
+    ),
+    responses(
+        (status = 200, description = "`time` and `variables`", body = Object),
+        (status = 401, description = "Missing or wrong token"),
+        (status = 404, description = "No such aggregate or file"),
+        (status = 409, description = "The aggregate is still being built"),
+    )
+)]
+async fn computed_offer(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    if !state.token_ok(query.get("token").map(String::as_str)) {
+        return unauthorized();
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        state
+            .compute_source(
+                query.get("aggregate").map(String::as_str),
+                query.get("path").map(String::as_str),
+            )
+            .map(|(loaded, ..)| compute::offer(&loaded.dataset))
+    })
+    .await;
+    match result {
+        Ok(Ok(offer)) => axum::Json(offer).into_response(),
+        Ok(Err((status, msg))) => error(status, msg),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }

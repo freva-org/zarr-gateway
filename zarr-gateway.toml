@@ -117,19 +117,23 @@ python_native = "pass-through"
 
 [aggregates]
 # Many files joined into one store: POST /api/aggregates, then
-# /a/{token}/{profile}/{id}.zarr (see the README). Setting `dir` turns this
-# on; without it the API answers 501.
+# /a/{token}/{profile}/{id}.zarr (see the README). Also means over time and
+# area of a joined store or a file: POST /api/computed, served the same way.
+# Setting `dir` turns both on; without it the API answers 501.
 #
 # Where joined stores are kept, one small JSON document each (about 200
 # bytes per input file): paths, sizes and mtimes of the files and the merged
-# metadata. Created (mode 0700) if missing; the service user must be able to
-# write here. Keep it outside `dirs`, on storage that survives a restart.
+# metadata. Computed means keep their values here too, in a data file next
+# to their document (a 30-year mean: one field per variable; monthly means:
+# one field per month). Created (mode 0700) if missing; the service user
+# must be able to write here. Keep it outside `dirs`, on storage that
+# survives a restart.
 dir = "/var/lib/zarr-gateway/aggregates"
 
-# Days an aggregate may go unused before it is deleted (checked every hour).
-# Serving it counts as use, and a signed link keeps it until the link
-# expires. 0 keeps them for good. A deleted one is rebuilt when asked for
-# again, under the same id.
+# Days an aggregate (or computed mean) may go unused before it is deleted
+# (checked every hour). Serving it counts as use, and a signed link keeps it
+# until the link expires. 0 keeps them for good. A deleted one is rebuilt
+# when asked for again, under the same id.
 keep_unused = 30
 
 # Most files one request may join, after expanding patterns.
@@ -147,7 +151,15 @@ builds = 2
 # With log_level = "info" (above) the log shows every build: its start,
 # every 100 files with the rate and the time left, and its end; "debug"
 # adds the time of each file.
+# A computation (POST /api/computed) reads this many time chunks at once;
+# chunk data is read without HDF5's lock, so there it helps fully.
 reads = 8
+
+# Most data one computation may read, in GB as stored uncompressed (a
+# variable's steps x its field size), so that one request cannot keep the
+# node busy for hours. Larger requests get 413 with what they would read;
+# 0 means no limit. Computations use the `builds` slots above.
+compute_max_gb = 500
 
 # Open files are not set here: a build keeps `reads` files open, and at
 # start the gateway raises its limit to the hard limit (`ulimit -Hn`, at most

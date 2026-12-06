@@ -7,8 +7,10 @@ them and without precomputed reference files. Existing kerchunk references
 A Zarr client (xarray, zarr-python, gridlook, …) asks for metadata and
 chunks; the gateway answers by reading the original file: chunk bytes are
 passed through untouched when the file's compression has a Zarr equivalent,
-and decoded and re-encoded otherwise. Nothing is copied, indexed in advance
-or stored on the side.
+and decoded and re-encoded otherwise. Serving a file copies nothing and
+needs nothing indexed in advance. Many files can be joined into one store,
+and means over time and area computed next to the data; those keep a small
+document (and the means their values) in a directory of their own.
 
 ```console
 $ zarr-gateway serve ~/data /work/bb1234
@@ -34,7 +36,8 @@ The portal does the same for a path you type in and shows the variables.
 
 ## Status
 
-Milestone 1: the data path, in **local mode** (one user, one directory).
+The data path in **local mode**: one user, one token, any number of
+served directories.
 
 | Format | Supported | Served as |
 | --- | --- | --- |
@@ -43,11 +46,13 @@ Milestone 1: the data path, in **local mode** (one user, one directory).
 | GRIB2 | product templates 4.0, 4.1, 4.8, 4.11; simple, complex, CCSDS, JPEG2000, PNG, run-length packing; bitmaps; regular lat/lon, regular and reduced Gaussian grids | decoded per message, with a decode cache |
 | kerchunk references | JSON (versions 0 and 1, templates, inline data) and Parquet directories; codecs zlib, LZ4, zstd, shuffle, and GRIB2 messages (`grib`, `gribscan.rawgrib`); local files only | chunks passed through or transcoded, GRIB decoded; see [kerchunk references](#kerchunk-references) |
 | Aggregates | many netCDF3/netCDF4/HDF5 files joined along time (or another dimension), variables in separate files merged; strict checks with problems reported per file; see [Aggregates](#aggregates) | chunks passed through where they line up with a file's, assembled from decoded pieces elsewhere |
+| Computed means | of a joined store or any file: over time (whole range, per year, season, month or day, or all years together) and over area (weighted by cell area); see [Computed means](#computed-means) | stored values, compressed on the way out |
 | Zarr v2 output | `.zmetadata`, `.zgroup`, `.zattrs`, `.zarray`, chunk keys | for both client profiles |
 
-Not yet: hardened multi-user mode (permission route, mTLS), GRIB files and
-kerchunk references as inputs of aggregates, netCDF4 groups and string
-variables, GRIB1, Zarr v3 output.
+Not yet: a mode for several clients (named client tokens, see the
+roadmap), GRIB files and kerchunk references as inputs of aggregates,
+statistics other than the mean, netCDF4 groups and string variables, GRIB1,
+Zarr v3 output.
 
 ## How it works
 
@@ -121,8 +126,11 @@ POST /api/links?token=…                create a signed link
 POST /api/aggregates?token=…           join files into one store (see Aggregates)
 GET /api/aggregates/{id}?token=…       how joining is going
 POST /api/patterns?token=…             what files and patterns match, before joining
+POST /api/computed?token=…             means over time or area (see Computed means)
+GET /api/computed/{id}?token=…         how computing is going
+GET /api/computed/offer?token=…&path=… what a file (or aggregate=ID) offers for that
 GET /a/{token}/{profile}/{id}.zarr/{key}
-                                       Zarr v2 keys of a joined store
+                                       Zarr v2 keys of a joined or computed store
 GET /healthz
 GET /openapi.json                      this API as OpenAPI 3.1 (also: zarr-gateway openapi)
 GET /docs                              the same, rendered (viewer loaded from jsDelivr)
@@ -177,8 +185,9 @@ directory for the built stores in the config:
 dir         = "/var/lib/zarr-gateway/aggregates"
 keep_unused = 30      # days until an unused aggregate is deleted; 0 = keep
 max_files   = 10000   # per request, after expanding patterns
-builds      = 2       # built at the same time; more wait in line
+builds      = 2       # built (or computed) at the same time; more wait in line
 reads       = 8       # files one build reads at the same time
+compute_max_gb = 500  # most data one computation reads, GB; 0 = no limit
 ```
 
 ```console
@@ -247,6 +256,82 @@ are all public need no token (`/a/-/...`).
   changed since building gives `409`; serving refreshes the aggregate's
   mtime once a day, and those unused for `keep_unused` days are deleted.
 
+## Computed means
+
+Means over time and over area of a joined store or a single file, worked
+out next to the data and stored as a store of their own, e.g. a 30-year
+climatology of 2,000 daily files as twelve maps for gridlook, or the area
+mean of a region as a time series. They live with the aggregates (the same
+`[aggregates] dir`, the same slots, cleanup and links) and are on whenever
+aggregates are.
+
+```console
+$ curl -s -X POST "$GW/api/computed?token=$T" -H 'content-type: application/json' \
+    -d '{"aggregate": "2cf2…", "variables": ["tas", "pr"], "time": "month",
+         "climatology": true, "range": ["1991", "2020"]}'
+{"id":"8b1f…","status":"computing","store":"8b1f….zarr","status_url":"/api/computed/8b1f…",
+ "description":"mean over time per month, all years together, 1991-01-01 to 2020-12-31","steps":21914,"steps_read":0}
+$ curl -s "$GW/api/computed/8b1f…?token=$T"
+{"id":"8b1f…","status":"ready",…,"dims":{"lat":640,"lon":1280,"time":12},"variables":["pr","tas"],"labels":["Jan","Feb",…]}
+```
+
+The result is `/a/{token}/{profile}/{store}` like a joined store; `POST
+/api/links` with `{"aggregate": id}` links it, and means of files that are
+all public need no token. `path` instead of `aggregate` computes on one
+file. The same request gives the same id: the stored result if no input
+changed, otherwise a new computation.
+
+- **Over time**: `time` is `all` (the whole range), `year`, `season` (DJF,
+  MAM, JJA, SON; December counts with the following January), `month` or
+  `day`, each period on its own as xarray's `resample` (CDO's `yearmean`,
+  `seasmean`, `monmean`, `daymean`); with `climatology` every year's month
+  or season together, as xarray's `groupby` (CDO's `ymonmean`,
+  `yseasmean`). A step belongs to the period its bounds' middle falls in,
+  and counts by its length from the time bounds: a yearly mean of monthly
+  data counts February less than January, as CDO's `yearmonmean` does
+  (`yearmean` and xarray don't). Without bounds every step counts the
+  same. Periods the data covers only in part (the first DJF of a range
+  starting in January) are kept and named in `warnings`.
+- **Range**: `range: [first, last]` with years, months or days (`1991`,
+  `1991-06`, `1991-06-15`); either may be `null`.
+- **Over area**: `area: true` weights each cell by its area: from the
+  variable's `cell_measures` (`area: areacella`) if that variable is in the
+  store; equally on HEALPix; or from one-dimensional latitude and longitude,
+  rotated or not, as (sin lat₂ − sin lat₁) × (lon₂ − lon₁) between the
+  cell bounds (halfway between the points if the file has none). Other
+  grids (2D latitude and longitude, projected x/y, unstructured, reduced
+  Gaussian) are refused unless they name their cell areas. CDO takes cell
+  edges as great circles, so on coarse grids its `fldmean` differs a little
+  (by up to 1% per cell area on a 15° grid, a few in a million on 1°). With
+  both, each step's area mean comes first, then the mean over time.
+- **Values**: missing values (`_FillValue`, `missing_value`, NaN) are left
+  out and the weights rescaled to what is left; packed values are unpacked
+  first. Sums are kept in 64-bit floats; results are float32 for float32 and
+  small packed data, as with CDO, float64 otherwise. Their attributes are
+  the input's without the packing, `cell_methods` extended (`time: mean
+  within years time: mean over years` for a climatology), and the
+  coordinates, bounds and grid mapping a map needs come along.
+- **Checks** before answering, from the metadata: the variables exist and
+  have the time dimension (first), area weights exist, the range holds
+  steps (`400` with every reason), and the data to read is at most
+  `compute_max_gb` (`413`). `GET /api/computed/offer` (and `compute` in a
+  ready aggregate's status) says beforehand what a store offers: its time
+  axis and, per variable, whether it has time and where its area weights
+  would come from, or why there are none.
+- **Running**: one pass over the data, `reads` time chunks at a time, in the
+  same `builds` slots as joins; memory holds one field of sums per period
+  being filled (twelve for a monthly climatology). Chunk data is read
+  without HDF5's lock, so the threads help fully.
+- **Stored** as `{dir}/{id}.json` with the values in `{id}.{n}.data` next
+  to it, a new data file for every computation. A served result checks
+  its inputs at most once a minute and answers `409` once one changed;
+  asking again computes it anew.
+
+```toml
+[aggregates]
+compute_max_gb = 500   # most data one computation reads, GB uncompressed; 0 = no limit
+```
+
 ## Config file
 
 Everything can also come from a TOML file, `zarr-gateway serve --config
@@ -263,7 +348,7 @@ then the defaults:
 | python codec | `--python-codec` | `[encoding] python` (default `lz4`) |
 | uncompressed data, python | `--python-raw` | `[encoding] python_raw` (default `compress`) |
 | compressed data, python | `--python-native` | `[encoding] python_native` (default `pass-through`) |
-| aggregates | | `[aggregates]` (off unless `dir` is set) |
+| aggregates and computed means | | `[aggregates]` (off unless `dir` is set) |
 | log level | `-v` (info), `-vv` (debug), or `ZARR_GATEWAY_LOG` | `log_level`: `error`, `warn` (default), `info`, `debug` |
 
 `DIR` and `--public` replace the lists from the config rather than adding
@@ -404,7 +489,10 @@ each supported feature, serves them, and checks that xarray reading through
 the gateway gets exactly what reading the file directly gets: bit-for-bit
 undecoded values, decoded values, dimensions and attributes, for both
 profiles. GRIB fields are compared with ecCodes, including coordinates. It
-also covers tokens, path confinement, 404s, ETags, HEAD and CORS.
+also covers tokens, path confinement, 404s, ETags, HEAD and CORS. Joined
+stores are compared with `xr.open_mfdataset`, computed means with xarray's
+`resample`, `groupby` and `weighted` and, where `cdo` is installed, with
+CDO's `monmean`, `seasmean`, `ymonmean`, `yearmonmean` and `fldmean`.
 
 `bench/replay.py` replays gridlook's request pattern (metadata, coordinates,
 then one time step at a time over six connections) and reports per-chunk
@@ -413,13 +501,16 @@ server time; `bench/make_bench_data.py` creates test files.
 ## Roadmap
 
 1. ~~Local mode, netCDF3/netCDF4/GRIB2, Zarr v2~~ (this release)
-2. Hardened mode: root on a node with the data, permission and link-signing
-   route behind mTLS, signed descriptors, JWT for private links
+2. Several clients (Freva instances, a portal): named and scoped client
+   tokens in place of mTLS, users asking through their client, reads
+   through signed links only; several gateways behind a load balancer
 3. ~~kerchunk references, JSON and Parquet~~
 4. ~~Aggregation: many files merged into one store, by time and by variable~~
    (next: GRIB and kerchunk inputs, a CLI)
-5. Access events for tiering systems; staging of offline files
-6. Zarr v3 output
+5. ~~Computed means over time and area~~ (next: sum, minimum, maximum and
+   the like; renaming variables and attributes)
+6. Access events for tiering systems; staging of offline files
+7. Zarr v3 output
 
 ## License
 

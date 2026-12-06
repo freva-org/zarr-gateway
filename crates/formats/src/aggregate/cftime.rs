@@ -69,6 +69,20 @@ impl Calendar {
         (table[month as usize] - table[month as usize - 1]) as u32
     }
 
+    /// Seconds from this calendar's origin to the start of `year-month-day`.
+    pub fn seconds(self, year: i64, month: u32, day: u32) -> Result<f64, String> {
+        Ok(self.day_number(year, month, day)? as f64 * 86400.0)
+    }
+
+    /// The first day of the month after `year-month`, as (year, month).
+    pub fn next_month(year: i64, month: u32) -> (i64, u32) {
+        if month == 12 {
+            (year + 1, 1)
+        } else {
+            (year, month + 1)
+        }
+    }
+
     /// Days from this calendar's origin to `year-month-day`.
     pub fn day_number(self, year: i64, month: u32, day: u32) -> Result<i64, String> {
         if !(1..=12).contains(&month) || day < 1 || day > self.days_in_month(year, month) {
@@ -222,10 +236,30 @@ impl TimeUnits {
         })
     }
 
-    /// Seconds since this calendar's origin for `value` in these units.
-    fn absolute(&self, value: f64) -> Option<f64> {
+    /// Seconds since this calendar's origin for `value` in these units;
+    /// `None` for months and years.
+    pub fn absolute(&self, value: f64) -> Option<f64> {
         match self.unit {
             Unit::Seconds(s) => Some(self.ref_day as f64 * 86400.0 + self.ref_seconds + value * s),
+            Unit::Calendrical => None,
+        }
+    }
+
+    /// The value in these units of `seconds` since this calendar's origin
+    /// (inverse of [`TimeUnits::absolute`]).
+    pub fn from_absolute(&self, seconds: f64) -> Option<f64> {
+        match self.unit {
+            Unit::Seconds(s) => {
+                Some((seconds - self.ref_day as f64 * 86400.0 - self.ref_seconds) / s)
+            }
+            Unit::Calendrical => None,
+        }
+    }
+
+    /// Seconds per unit; `None` for months and years.
+    pub fn seconds_per_unit(&self) -> Option<f64> {
+        match self.unit {
+            Unit::Seconds(s) => Some(s),
             Unit::Calendrical => None,
         }
     }

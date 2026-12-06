@@ -1,4 +1,4 @@
-//! Aggregates over HTTP.
+//! Aggregates and computed datasets over HTTP.
 //!
 //! A request names files and patterns; the server expands and checks them,
 //! answers right away and builds in the background, at most `builds` at
@@ -6,6 +6,11 @@
 //! hash of the options and the sorted files, so the same request always
 //! leads to the same store. Serving an aggregate refreshes its mtime at most
 //! once a day; those unused for `keep_unused` days are deleted.
+//!
+//! Computed datasets (means over time and area of an aggregate or a file)
+//! are jobs of the same kind, in the same slots, stored the same way, with
+//! their values in a data file next to the document: `{id}.{n}.data`, a new
+//! name for every computation, so a document never meets another's data.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -18,6 +23,7 @@ use sha2::{Digest, Sha256};
 use zarr_gateway_core::{EncodingOptions, Result};
 use zarr_gateway_formats::Allow;
 use zarr_gateway_formats::aggregate::{Aggregate, Options, Problems, build};
+use zarr_gateway_formats::compute;
 use zarr_gateway_formats::file::FileIdentity;
 
 use crate::cache::Loaded;
@@ -33,8 +39,11 @@ pub struct AggregateSettings {
     pub max_files: usize,
     /// Aggregates built at the same time; more wait in line.
     pub builds: usize,
-    /// Files one build reads at the same time.
+    /// Files one build reads at the same time; time chunks one
+    /// computation reads at the same time.
     pub reads: usize,
+    /// Most data one computation may read, in GB uncompressed; 0: no limit.
+    pub compute_max_gb: f64,
 }
 
 impl Default for AggregateSettings {
@@ -45,6 +54,7 @@ impl Default for AggregateSettings {
             max_files: 10_000,
             builds: 2,
             reads: 8,
+            compute_max_gb: 500.0,
         }
     }
 }
@@ -64,6 +74,10 @@ impl AggregateSettings {
             (1..=64).contains(&self.reads),
             "aggregates.reads must be between 1 and 64"
         );
+        anyhow::ensure!(
+            self.compute_max_gb.is_finite() && self.compute_max_gb >= 0.0,
+            "aggregates.compute_max_gb must be 0 (no limit) or a number of GB"
+        );
         Ok(())
     }
 }
@@ -78,8 +92,11 @@ const REVALIDATE_AFTER: Duration = Duration::from_secs(5);
 const TOUCH_AFTER: Duration = Duration::from_secs(86_400);
 /// Failed builds are remembered this long, for status requests.
 const KEEP_FAILED: Duration = Duration::from_secs(3_600);
-/// Temporary files of builds that died are deleted after this long.
+/// Temporary files of builds that died are deleted after this long, and so
+/// are data files no document refers to.
 const STALE_TMP: Duration = Duration::from_secs(86_400);
+/// How often a served computed dataset checks that its inputs are unchanged.
+const INPUTS_EVERY: Duration = Duration::from_secs(60);
 /// The prefix of a signed link's path claim that names an aggregate.
 pub const LINK_CLAIM: &str = "aggregate:";
 
@@ -104,33 +121,61 @@ pub fn is_id(text: &str) -> bool {
     text.len() == 32 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// The id of a computed dataset: of its source (an aggregate id or a file)
+/// and the request, 32 hex digits.
+pub fn computed_id(source: &str, request: &compute::Request) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"zarr-gateway computed 1\0");
+    hash.update(source.as_bytes());
+    hash.update([0]);
+    hash.update(serde_json::to_vec(request).unwrap_or_default());
+    hash.finalize()[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 enum Job {
     Building {
+        /// Files read (aggregates) or time steps (computed datasets).
         read: Arc<AtomicUsize>,
         total: usize,
+        /// For a computed dataset: what it computes.
+        what: Option<String>,
     },
     Failed {
         problems: Problems,
         total: usize,
+        what: Option<String>,
         at: Instant,
     },
 }
 
-/// Where an aggregate stands.
+/// Where an aggregate or computed dataset stands.
 pub enum Status {
-    Building { read: usize, total: usize },
-    Failed { problems: Problems, total: usize },
+    Building {
+        read: usize,
+        total: usize,
+        what: Option<String>,
+    },
+    Failed {
+        problems: Problems,
+        total: usize,
+        what: Option<String>,
+    },
     Ready(Arc<Opened>),
     Unknown,
 }
 
-/// A stored aggregate, opened for serving.
+/// A stored aggregate or computed dataset, opened for serving.
 pub struct Opened {
     pub aggregate: Aggregate,
     pub loaded: Arc<Loaded>,
     /// Whether every input lies under a public prefix.
     pub public: bool,
     checked: Mutex<Instant>,
+    /// When the inputs of a computed dataset were last found unchanged.
+    inputs_checked: Mutex<Instant>,
 }
 
 impl Opened {
@@ -213,21 +258,32 @@ impl Aggregates {
         self.dir.join(format!("{id}.json"))
     }
 
-    /// Where the aggregate `id` stands. Blocking: may read its document.
+    /// The most a computation may read, in bytes; `None`: no limit.
+    pub fn compute_limit(&self) -> Option<u64> {
+        (self.settings.compute_max_gb > 0.0).then_some((self.settings.compute_max_gb * 1e9) as u64)
+    }
+
+    /// Where the aggregate or computed dataset `id` stands. Blocking: may
+    /// read its document.
     pub fn status(&self, id: &str) -> Result<Status> {
         match self.jobs.lock().get(id) {
-            Some(Job::Building { read, total }) => {
+            Some(Job::Building { read, total, what }) => {
                 return Ok(Status::Building {
                     read: read.load(Ordering::Relaxed),
                     total: *total,
+                    what: what.clone(),
                 });
             }
             Some(Job::Failed {
-                problems, total, ..
+                problems,
+                total,
+                what,
+                ..
             }) => {
                 return Ok(Status::Failed {
                     problems: problems.clone(),
                     total: *total,
+                    what: what.clone(),
                 });
             }
             None => {}
@@ -242,18 +298,26 @@ impl Aggregates {
     fn open(&self, id: &str) -> Result<Option<Arc<Opened>>> {
         let path = self.path(id);
         if let Some(opened) = self.opened.get(id) {
-            let mut checked = opened.checked.lock();
-            if checked.elapsed() < REVALIDATE_AFTER {
-                return Ok(Some(opened.clone()));
-            }
-            match FileIdentity::of(&path) {
-                Ok(now) if same_document(&now, &opened.loaded.identity) => {
-                    touch(&path, &now);
-                    *checked = Instant::now();
-                    return Ok(Some(opened.clone()));
+            let fresh = {
+                let mut checked = opened.checked.lock();
+                if checked.elapsed() < REVALIDATE_AFTER {
+                    true
+                } else {
+                    match FileIdentity::of(&path) {
+                        Ok(now) if same_document(&now, &opened.loaded.identity) => {
+                            touch(&path, &now);
+                            *checked = Instant::now();
+                            true
+                        }
+                        _ => false,
+                    }
                 }
-                _ => self.opened.invalidate(id),
+            };
+            if fresh {
+                check_inputs(&opened)?;
+                return Ok(Some(opened));
             }
+            self.opened.invalidate(id);
         }
         let identity = match FileIdentity::of(&path) {
             Ok(identity) => identity,
@@ -261,15 +325,31 @@ impl Aggregates {
             Err(e) => return Err(e.into()),
         };
         let aggregate = Aggregate::read(&path)?;
-        let dataset = aggregate.open(self.allow.clone())?;
+        let dataset = match &aggregate.computed {
+            Some(computed) => {
+                if computed.data.is_empty() || computed.data.contains('/') {
+                    return Err(zarr_gateway_core::Error::corrupt(format!(
+                        "{id}: bad data file name {:?}",
+                        computed.data
+                    )));
+                }
+                aggregate.open_stored(self.allow.clone(), &self.dir.join(&computed.data))?
+            }
+            None => aggregate.open(self.allow.clone())?,
+        };
         let public = aggregate.files.iter().all(|f| (self.is_public)(&f.path));
         touch(&path, &identity);
+        let long_ago = Instant::now()
+            .checked_sub(INPUTS_EVERY * 2)
+            .unwrap_or_else(Instant::now);
         let opened = Arc::new(Opened {
             loaded: Arc::new(Loaded::new(identity, dataset, &self.encoding)),
             aggregate,
             public,
             checked: Mutex::new(Instant::now()),
+            inputs_checked: Mutex::new(long_ago),
         });
+        check_inputs(&opened)?;
         self.opened.insert(id.to_string(), opened.clone());
         Ok(Some(opened))
     }
@@ -306,6 +386,7 @@ impl Aggregates {
                 Job::Building {
                     read: read.clone(),
                     total,
+                    what: None,
                 },
             );
         }
@@ -369,6 +450,7 @@ impl Aggregates {
             let failed = |problems| Job::Failed {
                 problems,
                 total,
+                what: None,
                 at: Instant::now(),
             };
             match result {
@@ -385,6 +467,119 @@ impl Aggregates {
             }
         });
         Ok((id, true))
+    }
+
+    /// Ask for a computed dataset `id`: the stored one if its inputs are
+    /// unchanged, the one being computed, or a new computation of `request`
+    /// on `loaded`, reading `steps` time steps in all. `files` are the
+    /// input files to record, `source` names the aggregate or file, `what`
+    /// says what is computed. Returns whether a computation started.
+    /// Blocking; computations are spawned on `runtime`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute(
+        self: &Arc<Self>,
+        id: &str,
+        loaded: Arc<Loaded>,
+        request: compute::Request,
+        files: Vec<zarr_gateway_formats::aggregate::InputFile>,
+        source: String,
+        steps: usize,
+        what: String,
+        runtime: &tokio::runtime::Handle,
+    ) -> bool {
+        if let Ok(Some(opened)) = self.open(id)
+            && !self.jobs.lock().contains_key(id)
+            && inputs_unchanged(&opened.aggregate)
+        {
+            return false;
+        }
+        let read = Arc::new(AtomicUsize::new(0));
+        {
+            let mut jobs = self.jobs.lock();
+            jobs.retain(
+                |_, job| !matches!(job, Job::Failed { at, .. } if at.elapsed() > KEEP_FAILED),
+            );
+            if matches!(jobs.get(id), Some(Job::Building { .. })) {
+                return false;
+            }
+            jobs.insert(
+                id.to_string(),
+                Job::Building {
+                    read: read.clone(),
+                    total: steps,
+                    what: Some(what.clone()),
+                },
+            );
+        }
+        let this = self.clone();
+        let job_id = id.to_string();
+        let what2 = what.clone();
+        runtime.spawn(async move {
+            if this.permits.available_permits() == 0 {
+                tracing::info!(
+                    "computed {job_id}: waiting for one of {} builds to finish",
+                    this.settings.builds
+                );
+            }
+            let permit = this.permits.clone().acquire_owned().await;
+            let worker = this.clone();
+            let run_id = job_id.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let started = Instant::now();
+                tracing::info!("computed {run_id}: {what} of {source}, {steps} steps");
+                let plan = compute::plan(&loaded.dataset, &request).map_err(|problems| {
+                    let mut p = Problems::default();
+                    for reason in problems {
+                        p.list
+                            .push(zarr_gateway_formats::aggregate::Problem { file: None, reason });
+                    }
+                    p
+                })?;
+                let nonce = SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos());
+                let data = worker.dir.join(format!("{run_id}.{nonce:x}.data"));
+                let reads = worker.settings.reads;
+                let mut progress = |n: usize| {
+                    read.fetch_add(n, Ordering::Relaxed);
+                };
+                let result = compute::compute(&plan, files, source, &data, reads, &mut progress)
+                    .and_then(|doc| doc.write(&worker.path(&run_id)))
+                    .map_err(|e| Problems::one(format!("computing failed: {e}")));
+                let secs = started.elapsed().as_secs_f64();
+                match &result {
+                    Ok(()) => tracing::info!("computed {run_id}: ready after {secs:.1} s"),
+                    Err(problems) => tracing::info!(
+                        "computed {run_id}: failed after {secs:.1} s: {}",
+                        problems.list.first().map_or("", |p| p.reason.as_str())
+                    ),
+                }
+                result
+            })
+            .await;
+            this.opened.invalidate(&job_id);
+            let mut jobs = this.jobs.lock();
+            let failed = |problems| Job::Failed {
+                problems,
+                total: steps,
+                what: Some(what2.clone()),
+                at: Instant::now(),
+            };
+            match result {
+                Ok(Ok(())) => {
+                    jobs.remove(&job_id);
+                }
+                Ok(Err(problems)) => {
+                    jobs.insert(job_id, failed(problems));
+                }
+                Err(e) => {
+                    let reason = format!("computing failed: {e}");
+                    jobs.insert(job_id, failed(Problems::one(reason)));
+                }
+            }
+        });
+        true
     }
 
     /// Keep the stored aggregate at least until `until` (a signed link's
@@ -452,15 +647,43 @@ fn touch(path: &Path, identity: &FileIdentity) {
 
 /// Whether every input of `aggregate` is still the file it was built from.
 fn inputs_unchanged(aggregate: &Aggregate) -> bool {
+    changed_input(aggregate).is_none()
+}
+
+/// The first input of `aggregate` that is not the file it was built from.
+fn changed_input(aggregate: &Aggregate) -> Option<&Path> {
     aggregate
         .files
         .iter()
-        .all(|f| FileIdentity::of(&f.path).is_ok_and(|identity| f.matches(&identity)))
+        .find(|f| !FileIdentity::of(&f.path).is_ok_and(|identity| f.matches(&identity)))
+        .map(|f| f.path.as_path())
+}
+
+/// For a computed dataset, at most every `INPUTS_EVERY`: `Error::Changed`
+/// if one of its inputs changed since it was computed. (Aggregates notice
+/// that file by file, when they read one.)
+fn check_inputs(opened: &Opened) -> Result<()> {
+    if opened.aggregate.computed.is_none() {
+        return Ok(());
+    }
+    let mut checked = opened.inputs_checked.lock();
+    if checked.elapsed() < INPUTS_EVERY {
+        return Ok(());
+    }
+    if let Some(path) = changed_input(&opened.aggregate) {
+        return Err(zarr_gateway_core::Error::Changed(format!(
+            "{}: changed since this was computed; ask for it again",
+            path.display()
+        )));
+    }
+    *checked = Instant::now();
+    Ok(())
 }
 
 /// Delete stored aggregates in `dir` whose mtime is older than `max_age`
-/// (except those in `building`), and temporary files of builds that died.
-/// Returns the ids deleted.
+/// (except those in `building`), with their data files, and temporary
+/// files of builds that died. Data files no document refers to go after a
+/// day. Returns the ids deleted.
 pub fn cleanup(
     dir: &Path,
     max_age: Duration,
@@ -468,6 +691,7 @@ pub fn cleanup(
     building: &HashSet<String>,
 ) -> std::io::Result<Vec<String>> {
     let mut deleted = Vec::new();
+    let mut data_files = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -475,16 +699,36 @@ pub fn cleanup(
             continue;
         };
         let age = now.duration_since(modified).unwrap_or_default();
+        // `{id}.{n}.data` and `{id}.{n}.data.tmp`.
+        let data_id = name
+            .split_once('.')
+            .map(|(id, _)| id)
+            .filter(|id| is_id(id))
+            .map(str::to_string);
         if let Some(id) = name.strip_suffix(".json.tmp").filter(|id| is_id(id)) {
             if age > STALE_TMP && !building.contains(id) {
                 let _ = std::fs::remove_file(entry.path());
             }
-        } else if let Some(id) = name.strip_suffix(".json").filter(|id| is_id(id))
-            && age > max_age
-            && !building.contains(id)
-            && std::fs::remove_file(entry.path()).is_ok()
-        {
-            deleted.push(id.to_string());
+        } else if let Some(id) = name.strip_suffix(".json").filter(|id| is_id(id)) {
+            if age > max_age && !building.contains(id) && std::fs::remove_file(entry.path()).is_ok()
+            {
+                deleted.push(id.to_string());
+            }
+        } else if let Some(id) = data_id.clone().filter(|_| name.ends_with(".data.tmp")) {
+            if age > STALE_TMP && !building.contains(&id) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        } else if let Some(id) = data_id.filter(|_| name.ends_with(".data")) {
+            data_files.push((name, id, age, entry.path()));
+        }
+    }
+    for (name, id, age, path) in data_files {
+        let referenced = Aggregate::read(&dir.join(format!("{id}.json")))
+            .ok()
+            .and_then(|a| a.computed)
+            .is_some_and(|c| c.data == name);
+        if !referenced && (deleted.contains(&id) || age > STALE_TMP) && !building.contains(&id) {
+            let _ = std::fs::remove_file(path);
         }
     }
     Ok(deleted)
@@ -496,6 +740,16 @@ mod tests {
 
     #[test]
     fn ids() {
+        let request = compute::Request {
+            variables: vec!["tas".into()],
+            time: Some(compute::Per::Month),
+            climatology: false,
+            area: false,
+            range: None,
+        };
+        let c = computed_id("aggregate:x", &request);
+        assert!(is_id(&c));
+        assert_ne!(c, computed_id("aggregate:y", &request));
         let files = vec![PathBuf::from("/d/a.nc"), PathBuf::from("/d/b.nc")];
         let id = aggregate_id(&files, "time");
         assert!(is_id(&id));
@@ -504,6 +758,71 @@ mod tests {
         assert_ne!(id, aggregate_id(&files[..1], "time"));
         assert!(!is_id("../../etc/passwd"));
         assert!(!is_id(&id.to_uppercase()));
+    }
+
+    #[test]
+    fn cleanup_deletes_data_files_with_their_documents() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = |c: char| c.to_string().repeat(32);
+        let write = |name: &str, text: &str, age_days: u64| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            let when = SystemTime::now() - Duration::from_secs(age_days * 86_400);
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        };
+        let doc = |data: &str| {
+            let mut a = Aggregate::from_json(
+                r#"{"format": "zarr-gateway aggregate", "version": 1, "concat_dim": "time",
+                    "attrs": {}, "files": [], "arrays": []}"#,
+            )
+            .unwrap();
+            a.computed = Some(zarr_gateway_formats::aggregate::Computed {
+                description: "mean".into(),
+                source: "test".into(),
+                data: data.into(),
+                request: serde_json::Value::Null,
+                dates: Vec::new(),
+                labels: Vec::new(),
+            });
+            a.to_json()
+        };
+        let (a, b) = (id('a'), id('b'));
+        // Unused for 40 days: the document goes, and its data with it.
+        write(&format!("{a}.json"), &doc(&format!("{a}.1.data")), 40);
+        write(&format!("{a}.1.data"), "", 40);
+        // In use: its data stays; an older computation's goes after a day.
+        write(&format!("{b}.json"), &doc(&format!("{b}.2.data")), 1);
+        write(&format!("{b}.2.data"), "", 1);
+        write(&format!("{b}.1.data"), "", 2);
+        // Being written, or died writing.
+        write(&format!("{b}.3.data.tmp"), "", 0);
+        write(&format!("{a}.4.data.tmp"), "", 3);
+        let deleted = cleanup(
+            dir.path(),
+            Duration::from_secs(30 * 86_400),
+            SystemTime::now(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(deleted, vec![a.clone()]);
+        let mut left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            vec![
+                format!("{b}.2.data"),
+                format!("{b}.3.data.tmp"),
+                format!("{b}.json")
+            ]
+        );
     }
 
     #[test]

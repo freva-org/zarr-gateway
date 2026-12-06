@@ -17,7 +17,7 @@
 //! they don't (files with 11 and 12 months, say).
 
 pub mod cftime;
-mod data;
+pub(crate) mod data;
 mod source;
 
 use std::collections::{HashMap, HashSet};
@@ -37,7 +37,7 @@ use crate::kerchunk::{parse_dtype, parse_fill};
 use crate::{Allow, Format};
 use cftime::{Calendar, TimeUnits};
 use data::{from_f64s, read_array, to_f64s, values_dtype};
-use source::{FileArraySource, JoinedSource, Part, ValuesSource, same_decoding};
+use source::{FileArraySource, JoinedSource, Part, StoredSource, ValuesSource, same_decoding};
 pub use source::{FileInputs, Inputs};
 
 /// `format` of the stored document.
@@ -206,6 +206,29 @@ pub struct Aggregate {
     /// Attributes dropped and what the input readers skipped.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// For a computed dataset (means over time or area): what was computed.
+    /// Its values are in a data file next to the document (`Stored`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computed: Option<Computed>,
+}
+
+/// What a computed dataset holds and where it came from.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Computed {
+    /// In words: "mean over time per month, 1991-01-01 to 2020-12-31".
+    pub description: String,
+    /// The aggregate (`aggregate ID`) or file (`file PATH`) it was computed from.
+    pub source: String,
+    /// The name of its data file, next to the document.
+    pub data: String,
+    /// The request as the gateway read it.
+    pub request: Value,
+    /// The time axis of the result as dates, if it has one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dates: Vec<String>,
+    /// For a climatology: the name of each step ("Jan", "DJF").
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
 }
 
 /// One array of the aggregate.
@@ -242,6 +265,10 @@ pub enum DataSpec {
     },
     /// Joined from these input files, at their places on the joined axis.
     Files { files: Vec<usize> },
+    /// Computed: in the data file next to the document, from `offset` on,
+    /// every chunk in full (edge chunks padded), uncompressed and
+    /// little-endian, the chunks in C order.
+    Stored { offset: u64 },
 }
 
 /// `count` values `start, start + step, start + 2 * step, ...`, stored as
@@ -670,7 +697,7 @@ fn show_text(bytes: &[u8]) -> String {
 
 /// The variables named by a `grid_mapping` attribute: `rotated_pole`, or
 /// `crs` in the extended form `crs: lat lon crs2: x y`.
-fn grid_mapping_names(value: &str) -> Vec<&str> {
+pub(crate) fn grid_mapping_names(value: &str) -> Vec<&str> {
     let tokens: Vec<&str> = value.split_whitespace().collect();
     if tokens.iter().any(|t| t.ends_with(':')) {
         tokens.iter().filter_map(|t| t.strip_suffix(':')).collect()
@@ -1429,6 +1456,7 @@ fn join(summaries: Vec<Summary>, options: &Options) -> std::result::Result<Aggre
         files,
         arrays,
         warnings,
+        computed: None,
     })
 }
 
@@ -1586,7 +1614,7 @@ impl Aggregate {
                 DataSpec::File { file, .. } if *file >= self.files.len() => {
                     return bad(format!("{}: no input file {file}", spec.name));
                 }
-                DataSpec::File { .. } => {}
+                DataSpec::File { .. } | DataSpec::Stored { .. } => {}
                 DataSpec::Files { files } => {
                     let Some(axis) = spec.dims.iter().position(|d| *d == self.concat_dim) else {
                         return bad(format!("{}: not along {}", spec.name, self.concat_dim));
@@ -1616,10 +1644,41 @@ impl Aggregate {
         }))
     }
 
+    /// Whether some arrays are in a data file next to the document.
+    pub fn has_stored(&self) -> bool {
+        self.arrays
+            .iter()
+            .any(|a| matches!(a.data, DataSpec::Stored { .. }))
+    }
+
+    /// As [`Aggregate::open`], with stored arrays read from `data`.
+    pub fn open_stored(&self, allow: Allow, data: &Path) -> Result<Dataset> {
+        let file = std::fs::File::open(data)
+            .map_err(|e| Error::corrupt(format!("{}: {e}", data.display())))?;
+        let inputs = Arc::new(FileInputs {
+            files: self.files.clone(),
+            allow,
+        });
+        self.dataset_with(inputs, Some(Arc::new(file)))
+    }
+
     /// The aggregate as a dataset reading its inputs from `inputs`.
     pub fn dataset(&self, inputs: Arc<dyn Inputs>) -> Result<Dataset> {
+        self.dataset_with(inputs, None)
+    }
+
+    fn dataset_with(
+        &self,
+        inputs: Arc<dyn Inputs>,
+        data: Option<Arc<std::fs::File>>,
+    ) -> Result<Dataset> {
+        let format = if self.computed.is_some() {
+            "computed"
+        } else {
+            "aggregate"
+        };
         let mut dataset = Dataset {
-            format: "aggregate".to_string(),
+            format: format.to_string(),
             attrs: self.attrs.clone(),
             warnings: self.warnings.clone(),
             ..Default::default()
@@ -1683,6 +1742,23 @@ impl Aggregate {
                             self.concat_dim
                         ),
                         parts,
+                    })
+                }
+                DataSpec::Stored { offset } => {
+                    let file = data.clone().ok_or_else(|| {
+                        Error::corrupt(format!("{}: stored, but there is no data file", spec.name))
+                    })?;
+                    let chunk_bytes = spec.chunks.iter().product::<u64>() * dtype.size as u64;
+                    Arc::new(StoredSource {
+                        file,
+                        offset: *offset,
+                        chunk_bytes,
+                        grid: spec
+                            .shape
+                            .iter()
+                            .zip(&spec.chunks)
+                            .map(|(s, c)| s.div_ceil(*c))
+                            .collect(),
                     })
                 }
             };

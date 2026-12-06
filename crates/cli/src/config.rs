@@ -85,6 +85,8 @@ pub struct AggregatesSection {
     pub builds: usize,
     /// Files one build reads at the same time.
     pub reads: usize,
+    /// Most data one computation may read, GB uncompressed; 0: no limit.
+    pub compute_max_gb: Days,
 }
 
 impl Default for AggregatesSection {
@@ -96,6 +98,7 @@ impl Default for AggregatesSection {
             max_files: d.max_files,
             builds: d.builds,
             reads: d.reads,
+            compute_max_gb: Days(d.compute_max_gb),
         }
     }
 }
@@ -108,6 +111,7 @@ impl AggregatesSection {
             max_files: self.max_files,
             builds: self.builds,
             reads: self.reads,
+            compute_max_gb: self.compute_max_gb.0,
         };
         settings.validate()?;
         Ok(settings)
@@ -182,7 +186,7 @@ impl Default for Links {
     }
 }
 
-/// A number of days, written as an integer or a float.
+/// A number (of days, of GB), written as an integer, a float or a string.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Days(pub f64);
 
@@ -199,9 +203,10 @@ impl<'de> Deserialize<'de> for Days {
         Ok(Days(match Number::deserialize(d)? {
             Number::Int(i) => i as f64,
             Number::Float(f) => f,
-            Number::Text(t) => t.trim().parse().map_err(|_| {
-                serde::de::Error::custom(format!("expected a number of days, got {t:?}"))
-            })?,
+            Number::Text(t) => t
+                .trim()
+                .parse()
+                .map_err(|_| serde::de::Error::custom(format!("expected a number, got {t:?}")))?,
         }))
     }
 }

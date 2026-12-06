@@ -301,6 +301,39 @@ impl ArraySource for FileArraySource {
     }
 }
 
+/// Computed values in a data file: every chunk in full, C order, from
+/// `offset` on.
+pub struct StoredSource {
+    pub file: Arc<std::fs::File>,
+    pub offset: u64,
+    pub chunk_bytes: u64,
+    /// Chunks per dimension.
+    pub grid: Vec<u64>,
+}
+
+impl ArraySource for StoredSource {
+    fn native_encoding(&self) -> Option<Encoding> {
+        Some(Encoding::raw())
+    }
+
+    fn fetch(&self, idx: &[u64], _prefer_native: bool) -> Result<Chunk> {
+        use std::os::unix::fs::FileExt;
+        let mut n = 0u64;
+        for (i, g) in idx.iter().zip(&self.grid) {
+            n = n * g + i;
+        }
+        let mut out = vec![0u8; self.chunk_bytes as usize];
+        self.file
+            .read_exact_at(&mut out, self.offset + n * self.chunk_bytes)
+            .map_err(|e| Error::corrupt(format!("computed data: {e}")))?;
+        Ok(Chunk::Native(out))
+    }
+
+    fn describe(&self) -> String {
+        "computed, in the data file next to the document".to_string()
+    }
+}
+
 /// Values worked out while building, held in memory. Chunks split the
 /// first dimension.
 pub struct ValuesSource {

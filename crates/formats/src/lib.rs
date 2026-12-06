@@ -2,6 +2,7 @@
 //! their chunks straight from the original file.
 
 pub mod aggregate;
+pub mod compute;
 pub mod contiguous;
 pub mod file;
 pub mod grib2;
