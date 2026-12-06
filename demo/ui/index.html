@@ -43,9 +43,10 @@
   <section class="intro">
     <h1>Any file on disk, as a Zarr store</h1>
     <p>Type the path of a netCDF, HDF5 or GRIB file and inspect it, or add
-      several files and join them into one store. The gateway reads them where
-      they lie and serves them as Zarr on demand: nothing is converted, copied
-      or registered first.</p>
+      several files and join them into one store; then compute means over
+      time or area next to the data. The gateway reads the files where they
+      lie and serves them as Zarr on demand: nothing is converted, copied or
+      registered first.</p>
   </section>
 
   <form id="open" class="open" autocomplete="off">
@@ -137,6 +138,87 @@
           Visualise
         </button>
         <a id="globe-link" class="link" target="_blank" rel="noopener">Globe in a new tab</a>
+      </div>
+    </article>
+
+    <article class="card compute" id="compute" hidden aria-labelledby="compute-title">
+      <header class="card-head">
+        <h2 id="compute-title">Compute</h2>
+        <span class="hint">means next to the data, stored as a store of their own</span>
+      </header>
+      <form id="compute-form" autocomplete="off">
+        <div class="row">
+          <span class="label">Variables</span>
+          <div class="chips" id="compute-vars"></div>
+        </div>
+        <div class="row">
+          <span class="label">Mean over</span>
+          <label class="check"><input type="checkbox" id="over-time" checked> time</label>
+          <label class="check" id="area-label"><input type="checkbox" id="over-area"> area</label>
+          <small class="note" id="area-note"></small>
+        </div>
+        <div class="row" id="time-row">
+          <span class="label">Per</span>
+          <select id="per">
+            <option value="all">the whole range</option>
+            <option value="year">year</option>
+            <option value="season">season (DJF, MAM, JJA, SON)</option>
+            <option value="month">month</option>
+            <option value="day">day</option>
+          </select>
+          <label class="check" id="climatology-label"><input type="checkbox" id="climatology"> all years together</label>
+        </div>
+        <div class="row" id="range-row">
+          <span class="label">From</span>
+          <input id="range-from" spellcheck="false" placeholder="1991" aria-label="First year, month or day">
+          <span>to</span>
+          <input id="range-to" spellcheck="false" placeholder="2020-12" aria-label="Last year, month or day">
+        </div>
+        <p class="hint" id="compute-like"></p>
+        <div class="actions">
+          <button type="submit" class="primary" id="compute-go">Compute</button>
+          <span class="hint" id="compute-cost"></span>
+        </div>
+      </form>
+      <section id="compute-progress" class="progress" hidden>
+        <div class="bar"><span id="compute-bar"></span></div>
+        <span id="compute-progress-text"></span>
+      </section>
+      <div id="compute-problems" class="status error" hidden></div>
+    </article>
+
+    <article class="card" id="computed" hidden aria-labelledby="computed-title">
+      <header class="card-head">
+        <h2 id="computed-title" class="plain"></h2>
+        <span class="badge" id="computed-access"></span>
+        <span class="timing" id="computed-timing"></span>
+      </header>
+      <details id="computed-notes" class="notes" hidden>
+        <summary></summary>
+        <ul></ul>
+      </details>
+      <div id="charts" class="charts"></div>
+      <dl class="urls">
+        <div>
+          <dt>Python <span>xarray, zarr-python</span></dt>
+          <dd><code id="computed-python"></code><button type="button" class="ghost" data-copy="computed-python">Copy</button></dd>
+        </div>
+        <div>
+          <dt>Browser <span>gridlook, zarr.js</span></dt>
+          <dd><code id="computed-browser"></code><button type="button" class="ghost" data-copy="computed-browser">Copy</button></dd>
+        </div>
+      </dl>
+      <div class="snippet">
+        <pre><code id="computed-snippet"></code></pre>
+        <button type="button" class="ghost" data-copy="computed-snippet">Copy</button>
+      </div>
+      <div class="actions">
+        <button type="button" class="primary" id="computed-visualise">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.7 3.8 5.7 3.8 9s-1.3 6.3-3.8 9c-2.5-2.7-3.8-5.7-3.8-9S9.5 5.7 12 3z"/></svg>
+          Visualise
+        </button>
+        <button type="button" class="ghost" id="computed-csv" hidden>Download CSV</button>
+        <a id="computed-globe" class="link" target="_blank" rel="noopener">Globe in a new tab</a>
       </div>
     </article>
 

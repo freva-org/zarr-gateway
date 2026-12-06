@@ -1,8 +1,11 @@
 // The demo page: a file path in, or many files joined into one store, Zarr
-// URLs out, with the store's metadata and gridlook. Every request goes to
-// this page's own origin, which is nginx (demo/nginx.conf.in); the URLs
-// handed out use the public URL, if one is configured, so they also work for
-// people who reach the demo differently.
+// URLs out, with the store's metadata and gridlook, and means over time and
+// area computed next to the data. Every request goes to this page's own
+// origin, which is nginx (demo/nginx.conf.in); the URLs handed out use the
+// public URL, if one is configured, so they also work for people who reach
+// the demo differently.
+
+import { chart } from "./chart.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -141,19 +144,28 @@ async function showMetadata(url) {
 }
 
 // gridlook over the whole window. Our own copy under /gridlook/, so the
-// globe loads from this origin like everything else.
-let globeUrls = null;
-function openGlobe() {
+// globe loads from this origin like everything else. The store's globe and
+// the computed result's.
+const globes = { store: null, computed: null };
+let globeOpener = null;
+function openGlobe(urls, opener) {
   const dialog = $("globe");
-  $("globe-title").textContent = globeUrls.title;
-  $("globe-open").href = globeUrls.shared;
-  $("globe-frame").src = globeUrls.local;
+  globeOpener = opener;
+  $("globe-title").textContent = urls.title;
+  $("globe-open").href = urls.shared;
+  $("globe-frame").src = urls.local;
   dialog.showModal();
 }
+// gridlook's URLs for a store's browser path.
+const globeFor = (title, browser) => ({
+  title,
+  local: `${local("gridlook/")}#${local(browser)}`,
+  shared: `${shared("gridlook/")}#${shared(browser)}`,
+});
 $("globe-close").addEventListener("click", () => $("globe").close());
 $("globe").addEventListener("close", () => {
   $("globe-frame").src = "about:blank";
-  $("visualise").focus();
+  globeOpener?.focus();
 });
 $("globe-full").addEventListener("click", () => {
   if (document.fullscreenElement) document.exitFullscreen();
@@ -162,7 +174,8 @@ $("globe-full").addEventListener("click", () => {
 document.addEventListener("fullscreenchange", () => {
   $("globe-full").textContent = document.fullscreenElement ? "Exit full screen" : "Full screen";
 });
-$("visualise").addEventListener("click", openGlobe);
+$("visualise").addEventListener("click", () => openGlobe(globes.store, $("visualise")));
+$("computed-visualise").addEventListener("click", () => openGlobe(globes.computed, $("computed-visualise")));
 
 // Hide whatever the last request showed.
 function reset() {
@@ -170,8 +183,19 @@ function reset() {
   $("progress").hidden = true;
   $("problems").hidden = true;
   $("joined").hidden = true;
+  $("compute").hidden = true;
+  $("computed").hidden = true;
+  computing++;
   status("");
 }
+
+// How a store may be read, for the badge on a card.
+const access = (store) =>
+  store.link
+    ? store.expires
+      ? `Signed link until ${formatExpiry(store.expires)}`
+      : "Signed link, never expires"
+    : "Public, no token needed";
 
 // The result card, the same for one file and a joined store.
 async function showStore(store, { title, timing, joined }) {
@@ -181,21 +205,13 @@ async function showStore(store, { title, timing, joined }) {
   // File names in the code font, "9 files joined along time" in the text font.
   $("store-name").classList.toggle("plain", Boolean(joined));
   $("globe-title").classList.toggle("plain", Boolean(joined));
-  $("access").textContent = store.link
-    ? store.expires
-      ? `Signed link until ${formatExpiry(store.expires)}`
-      : "Signed link, never expires"
-    : "Public, no token needed";
+  $("access").textContent = access(store);
   $("timing").textContent = timing;
   $("url-python").textContent = python;
   $("url-browser").textContent = browser;
   $("snippet").textContent = `import xarray as xr\n\nds = xr.open_zarr(\n    "${python}",\n    consolidated=True,\n    zarr_format=2,\n)`;
-  globeUrls = {
-    title,
-    local: `${local("gridlook/")}#${local(store.browser)}`,
-    shared: `${shared("gridlook/")}#${browser}`,
-  };
-  $("globe-link").href = globeUrls.shared;
+  globes.store = globeFor(title, store.browser);
+  $("globe-link").href = globes.store.shared;
   if (joined) showJoined(joined);
   status("");
   $("result").hidden = false;
@@ -243,6 +259,13 @@ async function open(path) {
     $("go").disabled = false;
   }
   if (ticket !== current) return;
+  // What it offers for computing comes while the metadata loads.
+  fetch(local(`api/computed/offer?path=${encodeURIComponent(path)}`))
+    .then((r) => (r.ok ? r.json() : null))
+    .catch(() => null)
+    .then((offered) => {
+      if (ticket === current) showCompute({ path }, offered);
+    });
   await showStore(store, {
     title: decodeURIComponent(store.python.split("/").pop()),
     timing: `opened in ${formatTime(performance.now() - started)}`,
@@ -608,6 +631,7 @@ async function join() {
     }
     const store = await resolveJoined(state);
     if (ticket !== current) return;
+    showCompute({ aggregate: state.id }, state.compute);
     await showStore(store, {
       title: `${plural(state.files, "file")} joined along ${concat}`,
       timing: `ready in ${formatTime(performance.now() - started)}`,
@@ -620,6 +644,375 @@ async function join() {
     $("join-go").disabled = false;
   }
 }
+
+// Compute: means over time and area of the store shown, as the gateway
+// offers them (api/computed/offer, or `compute` in a join's status).
+
+let computeFrom = null;
+let offer = null;
+let chosen = new Set();
+let computing = 0;
+// The shortest period worth offering for data with steps this long.
+const PERIODS = { all: Infinity, year: 365 * 86400, season: 89 * 86400, month: 28 * 86400, day: 86400 };
+
+function showCompute(from, offered) {
+  computeFrom = from;
+  offer = offered;
+  const vars = offered?.variables ?? [];
+  $("compute").hidden = !vars.length;
+  $("computed").hidden = true;
+  $("compute-problems").hidden = true;
+  $("compute-progress").hidden = true;
+  if (!vars.length) return;
+  chosen = new Set([(vars.find((v) => v.time) ?? vars[0]).name]);
+  const time = offered.time;
+  $("over-time").disabled = !time;
+  $("over-time").checked = Boolean(time);
+  $("over-area").checked = !time;
+  $("range-row").hidden = !time;
+  $("range-from").value = time ? time.first.split(" ")[0] : "";
+  $("range-to").value = time ? time.last.split(" ")[0] : "";
+  // No period shorter than (or as long as) the data's own steps.
+  const step = time?.step_seconds ?? 0;
+  for (const option of $("per").options) {
+    option.hidden = option.disabled = step > 0 && PERIODS[option.value] <= step * 1.5;
+  }
+  if ($("per").selectedOptions[0]?.disabled) $("per").value = "all";
+  renderComputeVars();
+  updateCompute();
+}
+
+function renderComputeVars() {
+  $("compute-vars").replaceChildren(
+    ...offer.variables.map((v) => {
+      const chip = Object.assign(document.createElement("button"), { type: "button", textContent: v.name });
+      chip.classList.toggle("on", chosen.has(v.name));
+      chip.setAttribute("aria-pressed", chosen.has(v.name));
+      chip.title = `${v.name}(${v.dims.join(", ")})`;
+      chip.addEventListener("click", () => {
+        if (chosen.has(v.name) && chosen.size > 1) chosen.delete(v.name);
+        else chosen.add(v.name);
+        renderComputeVars();
+        updateCompute();
+      });
+      return chip;
+    }),
+  );
+}
+
+// The variables chosen, and what is asked of them.
+function computeChoice() {
+  const vars = offer.variables.filter((v) => chosen.has(v.name));
+  const time = $("over-time").checked && !$("over-time").disabled;
+  const area = $("over-area").checked && !$("over-area").disabled;
+  const per = time ? $("per").value : null;
+  const climatology = time && $("climatology").checked && !$("climatology").disabled;
+  const from = $("range-from").value.trim();
+  const to = $("range-to").value.trim();
+  return { vars, time, area, per, climatology, from, to };
+}
+
+function updateCompute() {
+  if (!offer) return;
+  const { vars } = computeChoice();
+  const without = vars.find((v) => !v.area);
+  $("over-area").disabled = Boolean(without);
+  if (without) $("over-area").checked = false;
+  $("area-label").classList.toggle("off", Boolean(without));
+  $("area-note").textContent = without
+    ? `Not for ${without.name}: ${without.area_problem}`
+    : $("over-area").checked
+      ? vars[0]?.area ?? ""
+      : "";
+  const timeless = vars.find((v) => !v.time);
+  $("over-time").disabled = !offer.time || Boolean(timeless);
+  if ($("over-time").disabled) $("over-time").checked = false;
+  $("time-row").hidden = !$("over-time").checked;
+  const per = $("per").value;
+  const climatology = per === "month" || per === "season";
+  $("climatology").disabled = !climatology;
+  if (!climatology) $("climatology").checked = false;
+  $("climatology-label").classList.toggle("off", !climatology);
+  const choice = computeChoice();
+  $("compute-go").disabled = !(choice.time || choice.area);
+  $("compute-like").replaceChildren(...likeText(choice));
+  $("compute-cost").textContent = costText(choice);
+}
+
+for (const id of ["over-time", "over-area", "per", "climatology", "range-from", "range-to"]) {
+  $(id).addEventListener("input", updateCompute);
+  $(id).addEventListener("change", updateCompute);
+}
+
+// "1991", "1991-06", "1991-06-15" as [start, end) in ms (standard
+// calendar: good enough for estimates and for CDO's seldate).
+function period(text) {
+  const m = text.match(/^(-?\d{1,4})(?:-(\d{1,2}))?(?:-(\d{1,2}))?/);
+  if (!m) return null;
+  const [y, mo, d] = [Number(m[1]), m[2] ? Number(m[2]) : null, m[3] ? Number(m[3]) : null];
+  const start = Date.UTC(y, (mo ?? 1) - 1, d ?? 1);
+  const end = d ? Date.UTC(y, mo - 1, d + 1) : mo ? Date.UTC(y, mo, 1) : Date.UTC(y + 1, 0, 1);
+  return [start, end];
+}
+const isoDay = (ms) => new Date(ms).toISOString().slice(0, 10);
+
+// About how many steps the range holds.
+function stepsIn({ from, to }) {
+  const time = offer.time;
+  if (!time) return 1;
+  const all = [period(time.first), period(time.last)];
+  if (!all[0] || !all[1]) return time.steps;
+  const [lo, hi] = [all[0][0], all[1][1]];
+  const a = from ? period(from)?.[0] ?? lo : lo;
+  const b = to ? period(to)?.[1] ?? hi : hi;
+  const share = Math.max(0, Math.min(hi, b) - Math.max(lo, a)) / (hi - lo || 1);
+  return Math.round(time.steps * Math.min(1, share));
+}
+
+function bytes(n) {
+  const units = ["bytes", "kB", "MB", "GB", "TB"];
+  let i = 0;
+  while (n >= 1000 && i < units.length - 1) {
+    n /= 1000;
+    i++;
+  }
+  return `${n < 10 && i ? n.toFixed(1) : Math.round(n)} ${units[i]}`;
+}
+
+function costText(choice) {
+  if (!choice.vars.length) return "";
+  const steps = stepsIn(choice);
+  if (offer.time && !steps) return "The range lies outside the data.";
+  const total = choice.vars.reduce((sum, v) => sum + v.step_bytes * (v.time ? steps : 1), 0);
+  return offer.time ? `Reads about ${plural(steps, "step")}, ${bytes(total)}` : `Reads ${bytes(total)}`;
+}
+
+// The same in CDO and in xarray, to show what is computed.
+function likeText({ vars, area, per, climatology, from, to }) {
+  if (!vars.length || (!per && !area)) return [];
+  const monthly = (offer.time?.step_seconds ?? 0) > 20 * 86400;
+  const t = offer.time?.dim ?? "time";
+  const ops = [];
+  if (per) {
+    ops.push({
+      all: "-timmean",
+      year: monthly ? "-yearmonmean" : "-yearmean",
+      season: climatology ? "-yseasmean" : "-seasmean",
+      month: climatology ? "-ymonmean" : "-monmean",
+      day: "-daymean",
+    }[per]);
+  }
+  if (area) ops.push("-fldmean");
+  const full = offer.time && from === offer.time.first.split(" ")[0] && to === offer.time.last.split(" ")[0];
+  const range = offer.time && !full && (from || to);
+  if (range) {
+    const a = from ? period(from) : null;
+    const b = to ? period(to) : null;
+    ops.push(`-seldate,${a ? isoDay(a[0]) : "0001-01-01"},${b ? isoDay(b[1] - 86400000) : "9999-12-31"}`);
+  }
+  ops.push(`-selname,${vars.map((v) => v.name).join(",")}`);
+  let xr = vars.length === 1 ? `ds["${vars[0].name}"]` : `ds[[${vars.map((v) => `"${v.name}"`).join(", ")}]]`;
+  if (range) xr += `.sel(${t}=slice(${from ? `"${from}"` : "None"}, ${to ? `"${to}"` : "None"}))`;
+  if (area) {
+    const v = vars[0];
+    const n = /HEALPix/.test(v.area ?? "") ? 1 : 2;
+    const dims = v.dims.slice(-n).map((d) => `"${d}"`).join(", ");
+    xr += `.weighted(area).mean(${n === 1 ? dims : `(${dims})`})`;
+  }
+  if (per) {
+    xr += {
+      all: `.mean("${t}")`,
+      year: `.resample(${t}="YS").mean()`,
+      season: climatology ? `.groupby("${t}.season").mean()` : `.resample(${t}="QS-DEC").mean()`,
+      month: climatology ? `.groupby("${t}.month").mean()` : `.resample(${t}="MS").mean()`,
+      day: `.resample(${t}="D").mean()`,
+    }[per];
+  }
+  const code = (text) => Object.assign(document.createElement("code"), { textContent: text });
+  const out = ["Like ", code(`cdo ${ops.join(" ")} in.nc out.nc`), " or ", code(xr)];
+  if (per && per !== "day") out.push(", with each step weighted by its length from the time bounds");
+  return out;
+}
+
+function showComputeProblems(reasons) {
+  $("compute-progress").hidden = true;
+  const box = $("compute-problems");
+  const sentence = (r) => r.charAt(0).toUpperCase() + r.slice(1);
+  box.replaceChildren(
+    ...reasons.map((r) => Object.assign(document.createElement("p"), { textContent: sentence(r) })),
+  );
+  box.hidden = false;
+}
+
+function computeProgress(read, total) {
+  $("compute-bar").style.width = `${total ? (100 * read) / total : 0}%`;
+  $("compute-progress-text").textContent = read
+    ? `Reading ${read} of ${plural(total, "step")}`
+    : `${plural(total, "step")} to read; waiting for a free slot…`;
+  $("compute-progress").hidden = false;
+}
+
+async function runCompute() {
+  const ticket = ++computing;
+  const choice = computeChoice();
+  $("compute-problems").hidden = true;
+  $("computed").hidden = true;
+  const body = { ...computeFrom, variables: choice.vars.map((v) => v.name), area: choice.area };
+  if (choice.per) {
+    body.time = choice.per;
+    body.climatology = choice.climatology;
+  }
+  if (offer.time && (choice.from || choice.to)) body.range = [choice.from || null, choice.to || null];
+  $("compute-go").disabled = true;
+  const started = performance.now();
+  try {
+    let response = await post("api/computed", body);
+    if (!response.ok) {
+      const answer = await response.clone().json().catch(() => null);
+      if (answer?.errors?.length) return showComputeProblems(answer.errors.map((e) => e.reason));
+      if (response.status === 501) return showComputeProblems(["This gateway does not compute: its config has no [aggregates] directory."]);
+      const text = (await response.text().catch(() => "")).trim();
+      return showComputeProblems([text || `Computing failed (HTTP ${response.status}).`]);
+    }
+    let state = await response.json();
+    while (state.status === "computing") {
+      computeProgress(state.steps_read, state.steps);
+      await sleep(500);
+      if (ticket !== computing) return;
+      response = await fetch(local(state.status_url));
+      if (!response.ok) throw await failure(response, "Asking how the computation is going");
+      state = await response.json();
+    }
+    $("compute-progress").hidden = true;
+    if (ticket !== computing) return;
+    if (state.status === "failed") return showComputeProblems(state.errors.map((e) => e.reason));
+    await showComputed(state, body, `ready in ${formatTime(performance.now() - started)}`, ticket);
+  } catch (e) {
+    if (ticket === computing) showComputeProblems([e.message]);
+  } finally {
+    $("compute-go").disabled = false;
+  }
+}
+
+$("compute-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  runCompute();
+});
+
+// The result: a store of its own. Maps go to gridlook, series get a chart.
+let csv = null;
+async function showComputed(state, body, timing, ticket) {
+  const store = await resolveJoined(state);
+  if (ticket !== computing) return;
+  const title = state.description.charAt(0).toUpperCase() + state.description.slice(1);
+  $("computed-title").textContent = title;
+  $("computed-access").textContent = access(store);
+  $("computed-timing").textContent = timing;
+  const python = shared(store.python);
+  $("computed-python").textContent = python;
+  $("computed-browser").textContent = shared(store.browser);
+  $("computed-snippet").textContent = `import xarray as xr\n\nds = xr.open_zarr(\n    "${python}",\n    consolidated=True,\n    zarr_format=2,\n)`;
+  globes.computed = globeFor(title, store.browser);
+  $("computed-globe").href = globes.computed.shared;
+  const notes = state.warnings || [];
+  $("computed-notes").hidden = !notes.length;
+  if (notes.length) {
+    $("computed-notes").querySelector("summary").textContent = plural(notes.length, "note");
+    $("computed-notes").querySelector("ul").replaceChildren(
+      ...notes.map((n) => Object.assign(document.createElement("li"), { textContent: n })),
+    );
+  }
+  const series = body.area;
+  $("computed-visualise").hidden = series;
+  $("computed-globe").hidden = series;
+  $("computed-csv").hidden = true;
+  $("charts").replaceChildren();
+  $("computed").hidden = false;
+  $("computed").scrollIntoView({ behavior: "smooth", block: "nearest" });
+  if (series) await drawCharts(store, state, ticket);
+}
+
+// Read a whole (small) array of the computed store through the browser
+// profile: zlib chunks, little-endian floats.
+async function readArray(base, meta, name) {
+  const zarray = meta[`${name}/.zarray`];
+  const dims = meta[`${name}/.zattrs`]?._ARRAY_DIMENSIONS ?? [];
+  const { shape, chunks, dtype, compressor } = zarray;
+  const typed = { "<f4": Float32Array, "<f8": Float64Array, "<i4": Int32Array, "<i8": BigInt64Array }[dtype];
+  if (!typed) throw new Error(`${name}: type ${dtype} cannot be charted`);
+  const rest = shape.slice(1).reduce((a, b) => a * b, 1);
+  const rows = shape.length ? shape[0] : 1;
+  const out = new Float64Array(rows * rest);
+  const count = shape.length ? Math.ceil(shape[0] / chunks[0]) : 1;
+  for (let i = 0; i < count; i++) {
+    const key = shape.length ? [i, ...shape.slice(1).map(() => 0)].join(".") : "0";
+    const response = await fetch(`${base}/${name}/${key}`);
+    if (response.status === 404) continue;
+    if (!response.ok) throw await failure(response, `Reading ${name}`);
+    let raw = await response.blob();
+    if (compressor?.id === "zlib") raw = await new Response(raw.stream().pipeThrough(new DecompressionStream("deflate"))).blob();
+    const values = new typed(await raw.arrayBuffer());
+    const offset = shape.length ? i * chunks[0] * rest : 0;
+    for (let j = 0; j < values.length && offset + j < out.length; j++) out[offset + j] = Number(values[j]);
+  }
+  return { values: out, shape, dims, attrs: meta[`${name}/.zattrs`] ?? {} };
+}
+
+async function drawCharts(store, state, ticket) {
+  const base = local(store.browser);
+  try {
+    const meta = (await fetch(`${base}/.zmetadata`).then((r) => r.json())).metadata;
+    const labels = state.labels?.length
+      ? state.labels
+      : (state.dates ?? []).map((d) => (d.endsWith(" 00:00:00") || / 12:00:00$/.test(d) ? d.split(" ")[0] : d));
+    const columns = [];
+    for (const name of state.variables ?? []) {
+      const a = await readArray(base, meta, name);
+      if (ticket !== computing) return;
+      const units = a.attrs.units ?? "";
+      const title = a.attrs.long_name ?? a.attrs.standard_name ?? name;
+      if (a.shape.length === 0 || !labels.length) {
+        const value = a.values[0];
+        $("charts").append(Object.assign(document.createElement("p"), {
+          className: "scalar",
+          textContent: `${name}: ${Number.isFinite(value) ? value.toPrecision(6) : "missing"} ${units}`,
+        }));
+        continue;
+      }
+      if (a.shape.length > 2) continue;
+      // Along a second dimension (levels, members): one line each, at most 8.
+      const lines = [];
+      const width = a.shape[1] ?? 1;
+      let along = null;
+      if (a.shape.length === 2 && meta[`${a.dims[1]}/.zarray`]) along = await readArray(base, meta, a.dims[1]);
+      for (let k = 0; k < Math.min(width, 8); k++) {
+        const values = Array.from({ length: a.shape[0] }, (_, i) => a.values[i * width + k]);
+        const label = a.shape.length === 2 ? `${a.dims[1]} ${along ? along.values[k] : k}` : name;
+        lines.push({ name: label, values });
+        columns.push({ name: a.shape.length === 2 ? `${name} ${label}` : name, values });
+      }
+      $("charts").append(chart({ title, units, labels, series: lines }));
+    }
+    csv = columns.length
+      ? ["date," + columns.map((c) => c.name).join(","),
+         ...labels.map((l, i) => [l, ...columns.map((c) => (Number.isFinite(c.values[i]) ? c.values[i] : ""))].join(","))].join("\n")
+      : null;
+    $("computed-csv").hidden = !csv;
+    $("computed-csv").dataset.name = `${state.id}.csv`;
+  } catch (e) {
+    $("charts").append(Object.assign(document.createElement("p"), { className: "hint", textContent: `Cannot draw the chart: ${e.message}` }));
+  }
+}
+
+$("computed-csv").addEventListener("click", () => {
+  if (!csv) return;
+  const url = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+  const a = Object.assign(document.createElement("a"), { href: url, download: $("computed-csv").dataset.name });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
 
 for (const button of document.querySelectorAll("[data-copy]")) {
   button.addEventListener("click", () => copy($(button.dataset.copy).textContent, button));

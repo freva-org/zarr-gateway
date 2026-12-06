@@ -435,8 +435,9 @@ as one store, aggregate them first and link the result.
 ## Demo behind nginx
 
 `demo/` puts nginx in front of the gateway, with a page that turns a file
-path into its Zarr URLs, shows the metadata and opens the file in gridlook,
-all on one origin:
+path into its Zarr URLs, joins many files into one store, computes means
+over time or area of either, shows the metadata, charts series and opens
+maps in gridlook, all on one origin:
 
 ```console
 $ just demo /work/bb1234/run1 --public /work/bb1234/run1/shared

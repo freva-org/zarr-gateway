@@ -2,13 +2,16 @@
 
 A proof of concept to show around: type the path of a netCDF, HDF5 or GRIB
 file, get its Zarr URLs, see its metadata, and open it on gridlook's globe,
-full screen if you like. nginx serves everything from one origin:
+full screen if you like. Or join many files into one store, and compute
+means over time or area of either, next to the data. nginx serves
+everything from one origin:
 
 ```
 browser ── nginx :8080 ─┬─ /             the page (demo/ui)
                         ├─ /gridlook/    a copy of gridlook
-                        └─ /z/-/  /s/    zarr-gateway on 127.0.0.1:8321
-                           /api/links
+                        └─ /z/-/  /a/-/  /s/
+                           /api/links  /api/aggregates  /api/patterns  /api/computed
+                                         zarr-gateway on 127.0.0.1:8321
 ```
 
 ## Start it
@@ -97,6 +100,18 @@ as for one file, with the dimensions, the variables and what was left out.
 The list is kept in the page's address (`join=`), so a reload or a
 bookmark brings it back.
 Joined stores live in `demo/run/aggregates/` and go after 30 days unused.
+
+**Compute** appears under the card of a file or a joined store: pick
+variables (click to add or remove), a mean over time, per year, season,
+month or day, or all years together (a climatology), a mean over area, or
+both, and a range of years, months or days. The line below says what that
+is in CDO and in xarray, and about how much it reads; a mean over area is
+offered for variables whose cell areas the gateway can work out, with
+where they come from or why not. **Compute** shows the steps read, then a
+card of its own: means with maps open in gridlook, series (anything over
+area) are charted on the page, with the value under the pointer and a CSV
+download. Either way you get its URLs and an `xr.open_zarr(...)` snippet.
+Computed stores live next to the joined ones and go the same way.
 
 ## Showing it to others
 

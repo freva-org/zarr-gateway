@@ -6,8 +6,12 @@
 #
 #   /             the demo page (demo/ui) and its settings (/config.json)
 #   /gridlook/    a copy of gridlook
-#   /z/-/  /s/    the gateway: files under public prefixes, signed links
-#   /api/links    link creation; nginx adds the gateway's token
+#   /z/-/  /a/-/  /s/
+#                 the gateway: files and joined or computed stores under
+#                 public prefixes, signed links
+#   /api/links  /api/aggregates  /api/patterns  /api/computed
+#                 links, joining files, computing means; nginx adds the
+#                 gateway's token
 #
 # The token stays in this file: /z/{token}/... is not proxied, so through
 # nginx only public files and signed links can be read. Anyone who can reach
@@ -133,6 +137,27 @@ http {
             # (break skips it for the two that match).
             rewrite ^(/api/aggregates(/[0-9a-f]+)?)$ $1?token=@TOKEN@? break;
             return 404;
+            proxy_pass http://zarr_gateway;
+        }
+
+        # Means over time and area: asking (POST) and how it is going
+        # (GET .../{id}). The results are stores like joined ones: /a/-/ and
+        # /s/ above.
+        location /api/computed {
+            limit_except GET POST {
+                deny all;
+            }
+            rewrite ^(/api/computed(/[0-9a-f]+)?)$ $1?token=@TOKEN@? break;
+            return 404;
+            proxy_pass http://zarr_gateway;
+        }
+
+        # What a file offers for computing (GET only): only `path` is passed on.
+        location = /api/computed/offer {
+            limit_except GET {
+                deny all;
+            }
+            rewrite ^ /api/computed/offer?token=@TOKEN@&path=$arg_path? break;
             proxy_pass http://zarr_gateway;
         }
 
