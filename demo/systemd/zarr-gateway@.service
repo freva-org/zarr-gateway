@@ -14,7 +14,7 @@
 
 [Unit]
 Description=zarr-gateway with ~/.config/zarr-gateway/%i.toml
-Documentation=https://github.com/antarcticrainforest/zarr-gateway
+Documentation=https://github.com/freva-org/zarr-gateway
 
 [Service]
 Type=simple

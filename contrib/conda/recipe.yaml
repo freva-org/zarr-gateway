@@ -1,0 +1,66 @@
+# conda-forge recipe (rattler-build format). Submit it to
+# conda-forge/staged-recipes as recipes/zarr-gateway/recipe.yaml after a
+# release, with the sha256 of that release's archive:
+#   curl -sL https://github.com/freva-org/zarr-gateway/archive/refs/tags/v0.1.0.tar.gz | sha256sum
+# conda-forge then keeps it in zarr-gateway-feedstock and updates it itself.
+#
+# Unlike the wheels, it links conda-forge's shared HDF5 (no static-hdf5
+# feature). The code needs HDF5 1.14 or later; the hdf5-metno-sys crate in
+# Cargo.lock decides the newest it accepts (0.12.5: 2.2).
+context:
+  name: zarr-gateway
+  version: "0.1.0"
+
+package:
+  name: ${{ name }}
+  version: ${{ version }}
+
+source:
+  url: https://github.com/freva-org/zarr-gateway/archive/refs/tags/v${{ version }}.tar.gz
+  sha256: 0000000000000000000000000000000000000000000000000000000000000000
+
+build:
+  number: 0
+  # Linux only: root mode switches identities with setfsuid.
+  skip:
+    - not linux
+  script:
+    - export HDF5_DIR="$PREFIX"
+    - cargo-bundle-licenses --format yaml --output THIRDPARTY.yml
+    - cargo install --locked --no-track --no-default-features --path crates/cli --root "$PREFIX"
+
+requirements:
+  build:
+    - ${{ compiler('c') }}
+    - ${{ stdlib('c') }}
+    - ${{ compiler('rust') }}
+    - cargo-bundle-licenses
+    - cmake
+    - make
+  host:
+    - hdf5 >=1.14,<2.3
+
+tests:
+  - script:
+      - zarr-gateway --version
+      - zarr-gateway openapi > openapi.json
+  - package_contents:
+      bin:
+        - zarr-gateway
+
+about:
+  homepage: https://zarr-gateway.readthedocs.io
+  repository: https://github.com/freva-org/zarr-gateway
+  documentation: https://zarr-gateway.readthedocs.io
+  summary: Serve netCDF, HDF5 and GRIB files as Zarr, on demand
+  description: |
+    zarr-gateway reads netCDF, HDF5 and GRIB files where they are and serves
+    them over HTTP as Zarr stores, without converting or copying the data.
+  license: MIT
+  license_file:
+    - LICENSE
+    - THIRDPARTY.yml
+
+extra:
+  recipe-maintainers:
+    - antarcticrainforest

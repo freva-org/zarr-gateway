@@ -1,0 +1,100 @@
+# zarr-gateway in service mode, started as root and reading every file as
+# the user a request is for, for systemd 239 to 246 (RHEL 8, Levante). Like
+# ../zarr-gateway-root.service, without what systemd 239 lacks:
+# LoadCredential= (247), ProtectKernelLogs= (244), ProtectClock= (245),
+# ProtectHostname= and RestrictSUIDSGID= (242), ProtectProc= and ProcSubset=
+# (247). The keys are read from /etc instead.
+# See https://zarr-gateway.readthedocs.io/en/latest/deployment/systemd/
+#
+# Before enabling:
+#   - /usr/local/bin/zarr-gateway: the binary;
+#   - /etc/zarr-gateway/gateway.toml: root:root, mode 600, with [callers],
+#     allow_from and
+#         [links]
+#         key_file = "/etc/zarr-gateway/link.key"
+#         [tls]
+#         cert = "/etc/zarr-gateway/tls/cert.pem"
+#         key = "/etc/zarr-gateway/tls/key.pem"
+#         [aggregates]
+#         dir = "/var/lib/zarr-gateway/aggregates"
+#         [root]
+#         public_user = "zarr-public"   # for callers that name no user
+#   - the keys: root:root, mode 600:
+#       (umask 077; openssl rand -hex 32 > /etc/zarr-gateway/link.key)
+#
+#   systemctl daemon-reload && systemctl enable --now zarr-gateway
+#   systemctl reload zarr-gateway     # after a certificate renewal
+#   journalctl -u zarr-gateway ZG_AUDIT=1 -o cat   # the audit log
+
+[Unit]
+Description=zarr-gateway (service mode, as root, reading as users)
+Documentation=https://zarr-gateway.readthedocs.io/en/latest/deployment/systemd/
+# Users are looked up through NSS (sssd, nslcd); data may be on network
+# file systems.
+After=network-online.target remote-fs.target nss-user-lookup.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# No User=: root, which the gateway accepts only in service mode.
+ExecStart=/usr/local/bin/zarr-gateway serve --config /etc/zarr-gateway/gateway.toml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+# Open requests get this long to finish after SIGTERM.
+TimeoutStopSec=30
+
+# Secrets: read from /etc (root:root, mode 600); systemd 239 has no
+# LoadCredential=.
+
+# /var/lib/zarr-gateway, root's, mode 700: aggregates and computed means.
+# The only place the gateway writes.
+StateDirectory=zarr-gateway
+StateDirectoryMode=0700
+UMask=0077
+# The gateway raises its soft limit to the hard one, up to 65536, and
+# sizes its caches of open files from it.
+LimitNOFILE=65536
+
+# Sandbox. Everything is read-only except the state directory.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+# Root keeps three capabilities: CAP_SETUID and CAP_SETGID to read each
+# file as the user a request is for (the kernel then checks, and drops the
+# file-system capabilities of that thread), and CAP_DAC_READ_SEARCH for the
+# gateway's own bookkeeping across users' directories (noticing changed
+# inputs of aggregates). No CAP_DAC_OVERRIDE: it cannot write others' files.
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_DAC_READ_SEARCH
+AmbientCapabilities=
+SystemCallArchitectures=native
+# The gateway's system calls (traced through its whole test suite, as root
+# too) are all in @system-service, and none in @privileged or @resources
+# but the three that switch a thread to a user. A call blocked all the
+# same fails with EPERM instead of killing the gateway.
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallFilter=setfsuid setfsgid setgroups
+SystemCallErrorNumber=EPERM
+# AF_UNIX: the journal (audit lines) and NSS daemons such as sssd.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# Not PrivateUsers=yes: it would map the users away, and the gateway reads
+# as them.
+#
+# Optional, on top of allow_from: let the kernel drop everything but the
+# proxies and services (and whatever NSS needs, if it talks LDAP itself).
+# IPAddressDeny=any
+# IPAddressAllow=localhost 10.50.1.12 10.50.2.0/24
+
+[Install]
+WantedBy=multi-user.target

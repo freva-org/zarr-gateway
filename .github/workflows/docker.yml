@@ -1,0 +1,69 @@
+name: Container image
+
+# Pushes ghcr.io/freva-org/zarr-gateway for linux/amd64 and linux/arm64,
+# from the binaries build.yml made earlier in the same run. Called by
+# release.yml (version tags and latest) and nightly.yml (nightly).
+
+on:
+  workflow_call:
+    inputs:
+      tags:
+        description: Tag rules for docker/metadata-action
+        type: string
+        required: true
+      flavor:
+        description: Flavor for docker/metadata-action (whether to add latest)
+        type: string
+        default: latest=auto
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: archives
+      - name: Binaries by platform
+        run: |
+          for pair in x86_64:amd64 aarch64:arm64; do
+            arch=${pair%%:*} platform=${pair##*:}
+            mkdir -p "dist/$platform"
+            tar xzf archives/zarr-gateway-*-"$arch"-linux-gnu.tar.gz \
+              --wildcards --strip-components=1 -C "dist/$platform" '*/zarr-gateway'
+          done
+          ls -l dist/*/zarr-gateway
+      - uses: docker/setup-buildx-action@v3
+      - name: Smoke test (amd64)
+        run: |
+          docker buildx build --build-arg BINARY=prebuilt --platform linux/amd64 \
+            --load -t zarr-gateway:test .
+          docker run --rm zarr-gateway:test --version
+      - uses: docker/metadata-action@v5
+        id: meta
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: ${{ inputs.tags }}
+          flavor: ${{ inputs.flavor }}
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          build-args: BINARY=prebuilt
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          provenance: mode=max
+          sbom: true

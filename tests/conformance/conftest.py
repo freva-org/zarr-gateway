@@ -99,9 +99,8 @@ def _start(binary: Path, roots: list[Path], extra: list[str], env: dict | None =
         line = proc.stdout.readline()
         if not line:
             break
-        if line.startswith("Portal:"):
-            url = line.split()[1]
-            base = url.split("/?")[0]
+        if line.startswith("Listening:"):
+            base = line.split()[1]
             break
     if base is None:
         proc.kill()

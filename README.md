@@ -17,6 +17,7 @@ $ zarr-gateway serve ~/data /work/bb1234
 zarr-gateway 0.1.0
 Serving: /home/me/data
          /work/bb1234
+Listening: http://127.0.0.1:8321
 Portal:  http://127.0.0.1:8321/?token=3f9c0e…
 Zarr:    http://127.0.0.1:8321/z/3f9c0e…/{python|browser}/{absolute path without extension}.zarr
 API:     http://127.0.0.1:8321/docs
@@ -36,8 +37,14 @@ The portal does the same for a path you type in and shows the variables.
 
 ## Status
 
-The data path in **local mode**: one user, one token, any number of
-served directories.
+Docs, with the systemd units and reverse proxy configs for every setup:
+<https://zarr-gateway.readthedocs.io/en/latest/>
+
+Two modes. **Local mode**: one user, one token, any number of served
+directories. **Service mode**: the gateway answers named services (Freva
+instances) with caller tokens, checks the file permissions of the users
+they name, and serves data only through signed links behind a proxy; see
+[Service mode](#service-mode).
 
 | Format | Supported | Served as |
 | --- | --- | --- |
@@ -49,10 +56,9 @@ served directories.
 | Computed means | of a joined store or any file: over time (whole range, per year, season, month or day, or all years together) and over area (weighted by cell area); see [Computed means](#computed-means) | stored values, compressed on the way out |
 | Zarr v2 output | `.zmetadata`, `.zgroup`, `.zattrs`, `.zarray`, chunk keys | for both client profiles |
 
-Not yet: a mode for several clients (named client tokens, see the
-roadmap), GRIB files and kerchunk references as inputs of aggregates,
-statistics other than the mean, netCDF4 groups and string variables, GRIB1,
-Zarr v3 output.
+Not yet: data in S3 (see the roadmap), GRIB files and kerchunk references
+as inputs of aggregates, statistics other than the mean, netCDF4 groups and
+string variables, GRIB1, Zarr v3 output.
 
 ## How it works
 
@@ -349,6 +355,9 @@ then the defaults:
 | uncompressed data, python | `--python-raw` | `[encoding] python_raw` (default `compress`) |
 | compressed data, python | `--python-native` | `[encoding] python_native` (default `pass-through`) |
 | aggregates and computed means | | `[aggregates]` (off unless `dir` is set) |
+| callers (service mode) | | `[callers.<name>]`, `min_uid`; see [Service mode](#service-mode) |
+| peers allowed to connect | | `allow_from` (required in service mode) |
+| HTTPS | | `[tls]` `cert`, `key` |
 | log level | `-v` (info), `-vv` (debug), or `ZARR_GATEWAY_LOG` | `log_level`: `error`, `warn` (default), `info`, `debug` |
 
 `DIR` and `--public` replace the lists from the config rather than adding
@@ -386,8 +395,10 @@ python_native = "pass-through"      # zlib/shuffle data: pass-through, or reenco
 ```
 
 Relative paths are relative to the config file. A file holding a secret
-(`token`, `key`, or the key file) must not be accessible by other users;
-the gateway refuses to start otherwise, as ssh does for private keys.
+(`token`, `key`, the key file, the TLS key, or any config with callers)
+must be owned by the gateway's user with mode 600, or by root with mode 640
+(a system unit whose service user is in the file's group); the gateway
+refuses to start otherwise, as ssh does for private keys.
 
 String values may use environment variables: `${NAME}`, or
 `${NAME:-default}` when the variable is unset or empty; `$$` is a literal
@@ -432,6 +443,40 @@ the config takes effect for existing links too. A single link cannot be
 revoked early; replacing the key revokes all of them. To share many files
 as one store, aggregate them first and link the result.
 
+## Service mode
+
+For a gateway behind Freva: services call the API with caller tokens,
+users get signed links.
+
+```toml
+allow_from = ["10.50.1.12"]            # the proxy and the services; required
+
+[links]
+key_file = "${CREDENTIALS_DIRECTORY}/link.key"
+
+[callers.freva-ces]                    # zarr-gateway caller-token freva-ces
+hashes = ["<sha256 of its token>"]
+```
+
+- Callers send `Authorization: Bearer zgc_...` and name the user each
+  request is for; the gateway checks that user's permissions (NSS groups,
+  mode bits, POSIX ACLs, every parent directory) before it makes a link,
+  an aggregate or a computed mean.
+- Data is read only through signed links (v2, naming caller and user),
+  with lifetimes per caller for user links and shared links. `/z/`, `/a/`,
+  the portal and pattern matching are off.
+- Every decision and refusal is audited as a JSON line in the journal
+  (`journalctl -u zarr-gateway ZG_AUDIT=1 -o cat`).
+- Only peers in `allow_from` get an answer; `[tls]` serves HTTPS and
+  reloads on SIGHUP. Users' clients reach the gateway through nginx, for
+  links only.
+
+[Service mode](https://zarr-gateway.readthedocs.io/en/latest/service-mode/)
+in the docs has the trust model and every setting;
+[systemd](https://zarr-gateway.readthedocs.io/en/latest/deployment/systemd/)
+and [reverse proxies](https://zarr-gateway.readthedocs.io/en/latest/deployment/proxies/)
+the deployment, with the files in [contrib/](contrib).
+
 ## Demo behind nginx
 
 `demo/` puts nginx in front of the gateway, with a page that turns a file
@@ -450,7 +495,8 @@ See [demo/README.md](demo/README.md).
 - A random token is required by default, also on `127.0.0.1`: on shared
   login nodes other users can reach your loopback ports.
 - `--no-token` is refused unless the address is loopback.
-- The gateway refuses to run as root.
+- The gateway refuses to run as root in local mode. As root it runs only in
+  service mode, reading every file as the user a request is for.
 - Every path is resolved and must end up under one of the served
   directories; `..` and symlinks pointing outside are refused. Paths outside
   get 403 whether they exist or not, so the gateway cannot be used to probe
@@ -459,14 +505,31 @@ See [demo/README.md](demo/README.md).
 - Without the token, files outside public prefixes all answer 401, whether
   they exist or not.
 
+## Installing
+
+```console
+pip install zarr-gateway                          # wheel with the binary
+docker pull ghcr.io/freva-org/zarr-gateway        # container image
+```
+
+Binaries for x86_64 and aarch64 Linux (glibc 2.28 and later) are on the
+[releases page](https://github.com/freva-org/zarr-gateway/releases), with a
+`nightly` pre-release built from `main`. A conda-forge recipe is in
+`contrib/conda/`. See
+[Installing](https://zarr-gateway.readthedocs.io/en/latest/#installing).
+
 ## Building
 
 ```console
 cargo build --release          # target/release/zarr-gateway, one executable
+just wheel                     # the Python wheel, as releases build it
+just image                     # the container image
 ```
 
 libhdf5 is compiled from source and linked statically (needs `cmake` and a C
-compiler); the binary only depends on the system libc. For a binary that runs
+compiler); the binary only depends on the system libc. To link a shared
+libhdf5 (1.14 or later) instead, as the conda package does, build with
+`--no-default-features` and point `HDF5_DIR` at its prefix. For a binary that runs
 on older systems (e.g. RHEL 8, glibc 2.28):
 
 ```console
@@ -502,16 +565,25 @@ server time; `bench/make_bench_data.py` creates test files.
 ## Roadmap
 
 1. ~~Local mode, netCDF3/netCDF4/GRIB2, Zarr v2~~ (this release)
-2. Several clients (Freva instances, a portal): named and scoped client
-   tokens in place of mTLS, users asking through their client, reads
-   through signed links only; several gateways behind a load balancer
+2. ~~Several clients: service mode with named caller tokens, users named
+   by their caller and checked against the file system, reads through
+   signed links only, audit, allowlist and TLS~~ (next: several gateways
+   behind a load balancer)
 3. ~~kerchunk references, JSON and Parquet~~
 4. ~~Aggregation: many files merged into one store, by time and by variable~~
    (next: GRIB and kerchunk inputs, a CLI)
 5. ~~Computed means over time and area~~ (next: sum, minimum, maximum and
    the like; renaming variables and attributes)
 6. Access events for tiering systems; staging of offline files
-7. Zarr v3 output
+7. Zarr v3 output (and HTTP `Range` on chunks, for sharding)
+8. Data in S3: an S3 reader behind the file layer (signed ranged GETs, no
+   AWS SDK). First kerchunk references pointing to `s3://`, netCDF3 and
+   GRIB, which need no libhdf5; then netCDF4/HDF5 through an HDF5 file
+   driver that reads through it. Access: public buckets read anonymously;
+   private ones with the gateway's own read-only credentials, each user's
+   access checked once by S3 itself when a link is made (a `HEAD` with a
+   presigned URL or credentials the caller passes), never storing users'
+   keys.
 
 ## License
 

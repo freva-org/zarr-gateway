@@ -93,6 +93,19 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Make a caller token for service mode and the hash for the config.
+    ///
+    /// The token goes to the caller (e.g. into freva-rest's secrets) and is
+    /// shown only here; the config gets only its hash, under
+    /// `[callers.NAME]`. Add the new hash next to the old one to rotate,
+    /// and remove the old one once the caller uses the new token.
+    CallerToken {
+        /// The caller's name, e.g. freva-ces.
+        name: String,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
     /// Print the HTTP API as an OpenAPI 3.1 document (JSON).
     Openapi,
     /// Show how files map to Zarr arrays and chunks.
@@ -176,6 +189,7 @@ fn main() -> ExitCode {
             base_url,
             json,
         } => link(&files, &config, expires, base_url, json),
+        Command::CallerToken { name, json } => caller_token(&name, json),
         Command::Openapi => {
             println!("{}", zarr_gateway_server::openapi_json());
             Ok(())
@@ -207,17 +221,22 @@ fn main() -> ExitCode {
 
 const DEFAULT_BIND: &str = "127.0.0.1:8321";
 
-/// Startup guardrails for local mode. Refusing to start beats a warning in a
-/// log nobody reads.
-fn check_guardrails(bind: &SocketAddr, token: &Option<String>) -> anyhow::Result<()> {
+/// Startup guardrails. Refusing to start beats a warning in a log nobody
+/// reads.
+fn check_guardrails(
+    bind: &SocketAddr,
+    token: &Option<String>,
+    service: bool,
+) -> anyhow::Result<()> {
     // SAFETY: geteuid has no preconditions.
-    if unsafe { libc::geteuid() } == 0 {
+    if unsafe { libc::geteuid() } == 0 && !service {
         anyhow::bail!(
-            "refusing to run as root: local mode serves whatever the current user can read. \
-             Run it as a normal user."
+            "refusing to run as root in local mode: it would serve whatever root can read. \
+             Run it as a normal user, or as root only in service mode, where every file is \
+             read as the user a caller names."
         );
     }
-    if token.is_none() && !bind.ip().is_loopback() {
+    if !service && token.is_none() && !bind.ip().is_loopback() {
         anyhow::bail!(
             "refusing to listen on {bind} without a token; drop --no-token or bind to 127.0.0.1"
         );
@@ -261,12 +280,43 @@ fn serve(
     let bind = bind
         .or(config.bind)
         .unwrap_or_else(|| DEFAULT_BIND.parse().unwrap());
-    let token = match (no_token, token.or(config.token.clone())) {
-        (true, _) => None,
-        (false, Some(t)) => Some(t),
-        (false, None) => Some(config::random_hex(16)?),
+    let service = config.service_mode();
+    anyhow::ensure!(
+        !(service && (token.is_some() || no_token)),
+        "--token and --no-token are for local mode; this config has callers (service mode)"
+    );
+    anyhow::ensure!(
+        !(service && config.token.is_some()),
+        "`token` and [callers] exclude each other: local mode has one token, \
+         service mode has callers"
+    );
+    let callers = config.callers()?;
+    let min_uid = config.min_uid;
+    let allow_from = config.allow_from()?;
+    anyhow::ensure!(
+        !service || !allow_from.is_empty(),
+        "service mode needs `allow_from`: the addresses of the proxies and services that \
+         call the gateway (it never talks to users' clients)"
+    );
+    let tls = config.tls()?;
+    // SAFETY: geteuid has no preconditions.
+    let root = (unsafe { libc::geteuid() } == 0 && service).then(|| config.root_settings());
+    anyhow::ensure!(
+        root.is_some() || config.root.is_none(),
+        "[root] is for a gateway started as root in service mode"
+    );
+    if service && tls.is_none() && !bind.ip().is_loopback() {
+        tracing::warn!(
+            "service mode on {bind} without TLS: caller tokens and links cross the network \
+             in clear text; set [tls] unless a proxy on this host terminates it"
+        );
+    }
+    let token = match (service, no_token, token.or(config.token.clone())) {
+        (true, _, _) | (false, true, _) => None,
+        (false, false, Some(t)) => Some(t),
+        (false, false, None) => Some(config::random_hex(16)?),
     };
-    check_guardrails(&bind, &token)?;
+    check_guardrails(&bind, &token, service)?;
     let dirs = if dirs.is_empty() { config.dirs } else { dirs };
     anyhow::ensure!(
         !dirs.is_empty(),
@@ -285,7 +335,7 @@ fn serve(
         .iter()
         .map(|d| zarr_gateway_server::Root::new(d))
         .collect::<anyhow::Result<Vec<_>>>()?;
-    let links = config.links.settings()?;
+    let links = config.links.settings(service)?;
     let aggregates = config.aggregates.settings()?;
     let encoding = zarr_gateway_core::EncodingOptions {
         python: match python_codec {
@@ -301,12 +351,20 @@ fn serve(
             None => config.encoding.python_native()?,
         },
     };
-    let runtime = tokio::runtime::Runtime::new()?;
-    runtime.block_on(async move {
+    // A thread the runtime starts from one reading as a user would keep that
+    // user's identity: put every new thread back to the process's own.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .on_thread_start(zarr_gateway_server::fsid::reset_thread)
+        .build()?;
+    let served = runtime.block_on(async move {
         let listener = tokio::net::TcpListener::bind(bind)
             .await
             .with_context(|| format!("cannot listen on {bind}"))?;
         let addr = listener.local_addr()?;
+        // Before printing the URLs: whoever waits for them may stop us at once.
+        let signals =
+            zarr_gateway_server::signals().context("cannot install signal handlers")?;
         let host = if addr.ip().is_unspecified() {
             "127.0.0.1".to_string()
         } else {
@@ -324,7 +382,24 @@ fn serve(
             let label = if i == 0 { "Public:" } else { "" };
             println!("{label:<9}{}", prefix.given.display());
         }
-        if links.allow_public {
+        if service {
+            // Lifetimes are per caller; and which addresses may connect.
+            let nets: Vec<String> = allow_from.iter().map(ToString::to_string).collect();
+            println!("Allowed: {}", nets.join(", "));
+            for name in callers.names() {
+                let caller = callers.get(name).expect("listed callers exist");
+                let shared = match caller.shared_links {
+                    Some(s) => format!("shared {} (at most {})", s.default, s.max),
+                    None => "no shared links".to_string(),
+                };
+                println!(
+                    "Caller:  {name}: {}, links {} (at most {}), {shared}",
+                    if caller.per_user { "per user" } else { "no users" },
+                    caller.user_links.default,
+                    caller.user_links.max,
+                );
+            }
+        } else if links.allow_public {
             println!(
                 "Links:   on, valid for {} by default, at most {}",
                 links.default_expiry, links.max_expiry
@@ -338,25 +413,51 @@ fn serve(
             };
             println!("Joins:   {} ({kept})", dir.display());
         }
-        println!("Portal:  http://{host}:{}/?token={url_token}", addr.port());
-        println!(
-            "Zarr:    http://{host}:{}/z/{url_token}/{{python|browser}}/{{absolute path without extension}}.zarr",
-            addr.port()
-        );
-        println!("API:     http://{host}:{}/docs", addr.port());
+        let scheme = if tls.is_some() { "https" } else { "http" };
+        let base = format!("{scheme}://{host}:{}", addr.port());
+        println!("Listening: {base}");
+        if service {
+            println!(
+                "Mode:    service (data only through signed links){}",
+                if root.is_some() {
+                    ", reading files as each request's user"
+                } else {
+                    ""
+                }
+            );
+        } else {
+            println!("Portal:  {base}/?token={url_token}");
+            println!(
+                "Zarr:    {base}/z/{url_token}/{{python|browser}}/{{absolute path without extension}}.zarr"
+            );
+        }
+        println!("API:     {base}/docs");
         use std::io::Write;
         std::io::stdout().flush()?;
         let config = zarr_gateway_server::Config {
             roots: roots.into_iter().map(|r| r.given).collect(),
             public: public.into_iter().map(|r| r.given).collect(),
             token,
+            callers,
+            min_uid: min_uid.unwrap_or(zarr_gateway_server::access::DEFAULT_MIN_UID),
+            allow_from,
+            tls,
+            root,
             links,
             encoding,
             aggregates,
         };
-        zarr_gateway_server::serve(config, listener).await
-    })
+        zarr_gateway_server::serve(config, listener, signals).await
+    });
+    // Builds and computations run on blocking threads and would otherwise
+    // keep the process alive until they finish. A half-built aggregate is
+    // never visible (written to a temporary name), so it is safe to leave.
+    runtime.shutdown_timeout(SHUTDOWN_GRACE);
+    served
 }
+
+/// How long a stopping gateway waits for running builds.
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn link(
     files: &[PathBuf],
@@ -369,11 +470,17 @@ fn link(
 
     let config = config::Config::load(config_path)?;
     anyhow::ensure!(
-        config.links.allow_public,
+        !config.service_mode(),
+        "{} has callers (service mode): there, links are made by callers through \
+         POST /api/links, so that each names its user and is audited",
+        config_path.display()
+    );
+    anyhow::ensure!(
+        config.links.allow_public == Some(true),
         "links are off: set `allow_public = true` in the [links] section of {}",
         config_path.display()
     );
-    let settings = config.links.settings()?;
+    let settings = config.links.settings(false)?;
     let key = LinkKey::new(settings.key.clone().expect("checked by settings()"))
         .map_err(anyhow::Error::msg)?;
     let expiry = match expires {
@@ -443,6 +550,35 @@ fn link(
         println!("  browser: {}", m["browser"].as_str().unwrap_or_default());
         println!("  python:  {}", m["python"].as_str().unwrap_or_default());
     }
+    Ok(())
+}
+
+fn caller_token(name: &str, as_json: bool) -> anyhow::Result<()> {
+    use zarr_gateway_server::callers;
+    anyhow::ensure!(
+        callers::valid_name(name),
+        "caller name {name:?}: use letters, digits, '-', '_' and '.' (at most 64)"
+    );
+    let random = config::random_bytes(32)?;
+    let (token, hash) = callers::new_token(&random).map_err(anyhow::Error::msg)?;
+    if as_json {
+        let out = serde_json::json!({"caller": name, "token": token, "hash": hash});
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+    println!("Token for the caller (shown only now; keep it secret):");
+    println!();
+    println!("  {token}");
+    println!();
+    println!("For the gateway's config:");
+    println!();
+    println!("  [callers.{name}]");
+    println!("  hashes = [\"{hash}\"]");
+    println!();
+    println!(
+        "The caller sends it as `Authorization: Bearer {}...`.",
+        callers::TOKEN_PREFIX
+    );
     Ok(())
 }
 

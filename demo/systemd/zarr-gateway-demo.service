@@ -14,7 +14,7 @@
 
 [Unit]
 Description=zarr-gateway demo page, in front of a gateway on another host
-Documentation=https://github.com/antarcticrainforest/zarr-gateway/blob/main/demo/README.md
+Documentation=https://github.com/freva-org/zarr-gateway/blob/main/demo/README.md
 Wants=network-online.target
 After=network-online.target
 

@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import signal
 import subprocess
+
+from conftest import TOKEN, _start
 
 
 def run(binary, *args, timeout=60):
@@ -52,3 +55,10 @@ def test_openapi_command(binary):
     assert out.returncode == 0
     spec = json.loads(out.stdout)
     assert spec["info"]["title"] == "zarr-gateway"
+
+
+def test_sigterm_stops_cleanly(binary, fixture_dir):
+    """systemd stops units with SIGTERM: exit 0, not killed by the signal."""
+    proc, _ = _start(binary, [fixture_dir], ["--token", TOKEN])
+    proc.send_signal(signal.SIGTERM)
+    assert proc.wait(timeout=15) == 0

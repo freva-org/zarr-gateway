@@ -1,0 +1,42 @@
+# Traefik v3, dynamic configuration (file provider) for zarr-gateway; see
+# traefik.yml next to this file.
+#
+# Requests no router takes, /api above all, get Traefik's 404. Traefik has
+# no built-in way to answer 410, so the old /data-portal/ is a 404 too.
+
+http:
+  routers:
+    zarr-gateway:
+      entryPoints: [websecure]
+      rule: >-
+        Host(`data.example.org`) && (
+          (PathPrefix(`/s/`) && (Method(`GET`) || Method(`HEAD`) || Method(`OPTIONS`)))
+          || Path(`/healthz`)
+        )
+      service: zarr-gateway
+      tls: {}
+
+  services:
+    zarr-gateway:
+      loadBalancer:
+        # The gateway's host name, as in its certificate. For a gateway on
+        # this host on loopback without TLS: http://127.0.0.1:8321, and no
+        # serversTransport.
+        servers:
+          - url: "https://zarr-gateway.internal:8321"
+        serversTransport: zarr-gateway
+        healthCheck:
+          path: /healthz
+          interval: 30s
+
+  # Upstream TLS (the gateway's [tls]), verified against its certificate.
+  serversTransports:
+    zarr-gateway:
+      serverName: zarr-gateway.internal
+      rootCAs:
+        - /etc/ssl/zarr-gateway/ca.pem
+
+tls:
+  certificates:
+    - certFile: /etc/ssl/data.example.org/fullchain.pem
+      keyFile: /etc/ssl/data.example.org/privkey.pem

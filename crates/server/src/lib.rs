@@ -29,19 +29,24 @@
 //! Files under a public prefix need no token (`-` in its place); a signed
 //! link (see [`links`]) opens one file for anyone until it expires.
 
+pub mod access;
 pub mod aggregates;
+pub mod audit;
 mod cache;
+pub mod callers;
+pub mod fsid;
 pub mod links;
+pub mod net;
 mod patterns;
 mod portal;
 
-use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Path as UrlPath, Query, State};
+use axum::extract::{ConnectInfo, Extension, Path as UrlPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -57,6 +62,7 @@ use zarr_gateway_formats::compute;
 pub use aggregates::AggregateSettings;
 use aggregates::{Aggregates, Status};
 pub use cache::DatasetCache;
+use callers::Callers;
 use links::{Claims, Expiry, LinkKey};
 use utoipa::OpenApi;
 
@@ -70,8 +76,12 @@ A file is a store at its absolute path with the extension replaced by `.zarr` \
 (`/work/tas.nc` -> `/work/tas.zarr`); a Zarr client appends the keys \
 (`.zmetadata`, `tas/0.0.0`, ...) to that URL. Local mode: one access token, set in the \
 config or printed by `zarr-gateway serve`. Files under public prefixes need no token, \
-and signed links open single files for anyone until they expire.",
-        license(name = "BSD-3-Clause", identifier = "BSD-3-Clause"),
+and signed links open single files for anyone until they expire. Service mode (a gateway \
+with callers): the API answers named services only, with `Authorization: Bearer zgc_...` \
+(never a token in the URL); requests name the `user` they are for, whose file \
+permissions are checked; data is read only through signed links; `/z/`, `/a/`, the \
+portal and `/api/patterns` are off.",
+        license(name = "MIT", identifier = "MIT"),
     ),
     paths(
         zarr_path,
@@ -87,6 +97,7 @@ and signed links open single files for anyone until they expire.",
         portal_page,
         healthz
     ),
+    modifiers(&CallerAuth),
     tags(
         (name = "zarr", description = "Zarr v2 stores, one per file"),
         (name = "aggregates", description = "Many files joined into one store"),
@@ -96,6 +107,26 @@ and signed links open single files for anyone until they expire.",
     )
 )]
 pub struct ApiDoc;
+
+/// The `caller` security scheme: caller tokens of service mode.
+struct CallerAuth;
+
+impl utoipa::Modify for CallerAuth {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        use utoipa::openapi::security::{Http, HttpAuthScheme, SecurityScheme};
+        let mut bearer = Http::new(HttpAuthScheme::Bearer);
+        bearer.bearer_format = Some("zgc_<64 hex>".into());
+        bearer.description = Some(
+            "Service mode: a caller token, made with `zarr-gateway caller-token NAME`. \
+             Local mode takes the `token` query parameter instead."
+                .into(),
+        );
+        openapi
+            .components
+            .get_or_insert_with(Default::default)
+            .add_security_scheme("caller", SecurityScheme::Http(bearer));
+    }
+}
 
 /// The OpenAPI description as pretty-printed JSON.
 pub fn openapi_json() -> String {
@@ -115,8 +146,22 @@ pub struct Config {
     pub roots: Vec<PathBuf>,
     /// Prefixes anyone may read without a token; each inside one of `roots`.
     pub public: Vec<PathBuf>,
-    /// Access token; `None` only when bound to loopback.
+    /// Access token of local mode; `None` only when bound to loopback.
     pub token: Option<String>,
+    /// Named callers. Any caller turns on service mode: the API takes
+    /// caller tokens instead of `token`, and data is read only through
+    /// signed links.
+    pub callers: Callers,
+    /// Service mode: users below this uid (root, system accounts) are
+    /// refused.
+    pub min_uid: u32,
+    /// Peers allowed to connect; empty: any. Required in service mode.
+    pub allow_from: Vec<net::Net>,
+    /// TLS certificate and key; `None`: plain HTTP.
+    pub tls: Option<net::TlsSettings>,
+    /// Set when the gateway runs as root (service mode only): files are
+    /// read as the user each request is for.
+    pub root: Option<RootSettings>,
     /// Signed links.
     pub links: LinkSettings,
     /// How chunks are encoded when they cannot be passed through.
@@ -316,6 +361,16 @@ struct AppState {
     roots: Vec<Root>,
     public: Vec<Root>,
     token: Option<String>,
+    /// Not empty in service mode.
+    callers: Callers,
+    /// Looks up the users callers name.
+    users: access::Users,
+    /// Where audit lines go (service mode).
+    audit: audit::Sink,
+    /// Peers allowed to connect; empty: any.
+    allow_from: Vec<net::Net>,
+    /// Set when running as root: reading as users.
+    root: Option<RootMode>,
     links: Links,
     cache: DatasetCache,
     /// Store path in the URL -> file, for a few seconds.
@@ -433,6 +488,26 @@ pub fn router(config: Config) -> anyhow::Result<Router> {
         public.push(prefix);
     }
     config.links.validate()?;
+    let service = !config.callers.is_empty();
+    anyhow::ensure!(
+        !service || config.token.is_none(),
+        "a token and callers exclude each other: local mode has one token, \
+         service mode has callers"
+    );
+    let root = match &config.root {
+        None => None,
+        Some(settings) => Some(root_mode(settings, &config.callers, config.min_uid)?),
+    };
+    anyhow::ensure!(
+        !service || !config.allow_from.is_empty(),
+        "service mode needs `allow_from`: the addresses of the proxies and services \
+         that call the gateway"
+    );
+    anyhow::ensure!(
+        !service || config.links.allow_public,
+        "service mode needs signed links (data is read only through them): \
+         give the [links] section a key"
+    );
     let key = match (config.links.allow_public, config.links.key) {
         (true, Some(key)) => Some(LinkKey::new(key).map_err(anyhow::Error::msg)?),
         _ => None,
@@ -460,6 +535,11 @@ pub fn router(config: Config) -> anyhow::Result<Router> {
         roots,
         public,
         token: config.token,
+        callers: config.callers,
+        users: access::Users::new(config.min_uid),
+        audit: audit::Sink::from_env(),
+        allow_from: config.allow_from,
+        root,
         links: Links {
             key,
             default_expiry: config.links.default_expiry,
@@ -475,23 +555,44 @@ pub fn router(config: Config) -> anyhow::Result<Router> {
         .allow_headers(Any)
         .allow_private_network(true)
         .expose_headers([header::ETAG, header::CONTENT_LENGTH]);
-    Ok(Router::new()
-        .route("/", get(portal_page))
+    let common = Router::new()
         .route("/healthz", get(healthz))
         .route("/openapi.json", get(openapi))
         .route("/docs", get(|| async { Html(DOCS_PAGE) }))
-        .route("/z/{token}/{profile}/{*path}", get(zarr_path))
         .route("/s/{link}/{profile}/{*rest}", get(link_path))
-        .route("/a/{token}/{profile}/{*path}", get(aggregate_path))
         .route("/api/links", post(create_link))
         .route("/api/aggregates", post(create_aggregate))
-        .route("/api/patterns", post(preview_patterns))
         .route("/api/aggregates/{id}", get(aggregate_status))
         .route("/api/computed", post(create_computed))
         .route("/api/computed/offer", get(computed_offer))
-        .route("/api/computed/{id}", get(computed_status))
+        .route("/api/computed/{id}", get(computed_status));
+    let app = if state.callers.is_empty() {
+        common
+            .route("/", get(portal_page))
+            .route("/z/{token}/{profile}/{*path}", get(zarr_path))
+            .route("/a/{token}/{profile}/{*path}", get(aggregate_path))
+            .route("/api/patterns", post(preview_patterns))
+    } else {
+        // Service mode: no URL holds a token, and directories are not
+        // listed for anyone. Clear 404s instead of empty ones.
+        common
+            .route("/", get(not_in_service_mode))
+            .route("/z/{*rest}", get(not_in_service_mode))
+            .route("/a/{*rest}", get(not_in_service_mode))
+            .route("/api/patterns", post(not_in_service_mode))
+    };
+    Ok(app
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            audit_requests,
+        ))
         .layer(cors)
         .layer(TraceLayer::new_for_http().make_span_with(RequestSpan))
+        // Outermost: refused peers get nothing else.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            allow_peers,
+        ))
         .with_state(state))
 }
 
@@ -506,7 +607,8 @@ impl<B> tower_http::trace::MakeSpan<B> for RequestSpan {
         tracing::debug_span!(
             "request",
             method = %request.method(),
-            path = %hide_secrets(request.uri())
+            path = %hide_secrets(request.uri()),
+            caller = tracing::field::Empty,
         )
     }
 }
@@ -537,18 +639,103 @@ fn hide_secrets(uri: &axum::http::Uri) -> String {
     shown
 }
 
-/// Serve until Ctrl-C.
-pub async fn serve(config: Config, listener: tokio::net::TcpListener) -> anyhow::Result<()> {
+/// Serve until SIGINT or SIGTERM (see [`signals`]), then finish open
+/// requests; reload TLS on SIGHUP.
+pub async fn serve(
+    config: Config,
+    listener: tokio::net::TcpListener,
+    signals: Signals,
+) -> anyhow::Result<()> {
+    let Signals {
+        interrupt,
+        terminate,
+        hangup,
+    } = signals;
+    let shutdown = shutdown_on(interrupt, terminate);
+    let tls = config.tls.clone();
     let app = router(config)?;
+    let Some(tls) = tls else {
+        reload_on(hangup, None);
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<net::PeerAddr>(),
+        )
+        .with_graceful_shutdown(shutdown)
+        .await?;
+        return Ok(());
+    };
+    let acceptor = Arc::new(parking_lot::RwLock::new(net::acceptor(&tls)?));
+    reload_on(hangup, Some((tls, acceptor.clone())));
     axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
+        net::TlsListener::new(listener, acceptor)?,
+        app.into_make_service_with_connect_info::<net::PeerAddr>(),
     )
-    .with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
+    .with_graceful_shutdown(shutdown)
     .await?;
     Ok(())
+}
+
+/// On SIGHUP, load the TLS certificate and key again (after a renewal);
+/// a failed reload keeps the current ones. Without TLS, SIGHUP is ignored
+/// rather than ending the gateway (its default action).
+fn reload_on(
+    mut hangup: tokio::signal::unix::Signal,
+    tls: Option<(
+        net::TlsSettings,
+        Arc<parking_lot::RwLock<tokio_rustls::TlsAcceptor>>,
+    )>,
+) {
+    tokio::spawn(async move {
+        while hangup.recv().await.is_some() {
+            let Some((settings, acceptor)) = &tls else {
+                tracing::info!("SIGHUP: nothing to reload (no TLS)");
+                continue;
+            };
+            let settings = settings.clone();
+            match tokio::task::spawn_blocking(move || net::acceptor(&settings)).await {
+                Ok(Ok(new)) => {
+                    *acceptor.write() = new;
+                    tracing::info!("SIGHUP: TLS certificate and key reloaded");
+                }
+                Ok(Err(e)) => {
+                    tracing::error!("SIGHUP: keeping the current TLS certificate: {e:#}");
+                }
+                Err(e) => tracing::error!("SIGHUP: reload failed: {e}"),
+            }
+        }
+    });
+}
+
+/// The signals the gateway handles: SIGINT and SIGTERM stop it (systemd
+/// stops a unit with SIGTERM, whose default action would end the process
+/// without finishing open requests), SIGHUP reloads TLS. Their handlers are
+/// installed when this is called, not when they are first waited for, so
+/// call it before announcing that the gateway is up. Needs a tokio runtime.
+pub struct Signals {
+    interrupt: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
+    hangup: tokio::signal::unix::Signal,
+}
+
+/// Install the handlers; see [`Signals`].
+pub fn signals() -> std::io::Result<Signals> {
+    use tokio::signal::unix::{SignalKind, signal};
+    Ok(Signals {
+        interrupt: signal(SignalKind::interrupt())?,
+        terminate: signal(SignalKind::terminate())?,
+        hangup: signal(SignalKind::hangup())?,
+    })
+}
+
+async fn shutdown_on(
+    mut interrupt: tokio::signal::unix::Signal,
+    mut terminate: tokio::signal::unix::Signal,
+) {
+    tokio::select! {
+        _ = interrupt.recv() => {}
+        _ = terminate.recv() => {}
+    }
+    tracing::info!("shutting down");
 }
 
 fn constant_time_eq(a: &str, b: &str) -> bool {
@@ -559,7 +746,129 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
             == 0
 }
 
+/// Root mode: reading files as users.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RootSettings {
+    /// Whom callers that name no user (`per_user = false`) read as.
+    pub public_user: Option<String>,
+    /// How long a user's access to a file or aggregate, checked by the
+    /// kernel, holds before a link checks it again.
+    pub recheck: Duration,
+}
+
+impl Default for RootSettings {
+    fn default() -> Self {
+        Self {
+            public_user: None,
+            recheck: Duration::from_secs(60),
+        }
+    }
+}
+
+/// Root mode, running.
+struct RootMode {
+    public: Option<Arc<access::Identity>>,
+    recheck: Duration,
+    /// (uid, linked path or aggregate) → when the kernel last said yes.
+    granted: parking_lot::Mutex<std::collections::HashMap<(u32, String), Instant>>,
+}
+
+/// Who made an API request.
+#[derive(Clone, Debug, PartialEq)]
+enum Who {
+    /// The holder of local mode's token (or anyone, without a token).
+    Local,
+    /// A named caller, in service mode.
+    Caller(Arc<callers::Caller>),
+}
+
+impl Who {
+    /// The user a request is for, checked against who is calling: local
+    /// mode names no users; a caller that works for users must name one, a
+    /// caller that doesn't may not.
+    fn user(&self, user: Option<&str>) -> Result<Option<String>, Box<Response>> {
+        let refuse = |msg: String| Err(Box::new(error(StatusCode::BAD_REQUEST, msg)));
+        match (self, user) {
+            (Who::Local, None) => Ok(None),
+            (Who::Local, Some(_)) => {
+                refuse("`user` is for gateways in service mode; this one has one token".into())
+            }
+            (Who::Caller(c), None) if c.per_user => refuse(format!(
+                "caller {} works for users: name the user (`user`) the request is for",
+                c.name
+            )),
+            (Who::Caller(c), Some(_)) if !c.per_user => refuse(format!(
+                "caller {} does not work for users (per_user = false): leave out `user`",
+                c.name
+            )),
+            (Who::Caller(_), None) => Ok(None),
+            (Who::Caller(_), Some(u)) if callers::valid_user(u) => Ok(Some(u.to_string())),
+            (Who::Caller(_), Some(u)) => refuse(format!(
+                "not a user name: {:?}",
+                u.chars().take(64).collect::<String>()
+            )),
+        }
+    }
+
+    /// Record the caller in an audit note.
+    fn note(&self, note: &audit::Note) {
+        if let Who::Caller(c) = self {
+            note.caller(&c.name);
+        }
+    }
+
+    /// The link claims for a link this caller makes for `user`.
+    fn claims(&self, claims: Claims, user: Option<&str>, shared: bool) -> Claims {
+        match self {
+            Who::Local => claims,
+            Who::Caller(c) => claims.for_caller(&c.name, user, shared),
+        }
+    }
+}
+
 impl AppState {
+    /// Who is calling the API: in local mode the `token` query parameter,
+    /// in service mode an `Authorization: Bearer` caller token. A token in
+    /// the query is refused in service mode, so caller tokens never end up
+    /// in URLs and access logs.
+    fn authorize(
+        &self,
+        headers: &HeaderMap,
+        query: &std::collections::HashMap<String, String>,
+    ) -> Result<Who, Box<Response>> {
+        if self.callers.is_empty() {
+            return if self.token_ok(query.get("token").map(String::as_str)) {
+                Ok(Who::Local)
+            } else {
+                Err(Box::new(unauthorized()))
+            };
+        }
+        if query.contains_key("token") {
+            return Err(Box::new(error(
+                StatusCode::BAD_REQUEST,
+                "this gateway takes caller tokens in an `Authorization: Bearer` header, \
+                 never in the URL",
+            )));
+        }
+        let token = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(callers::bearer);
+        match token.and_then(|t| self.callers.find(t)) {
+            Some(caller) => {
+                tracing::Span::current().record("caller", caller.name.as_str());
+                Ok(Who::Caller(caller))
+            }
+            None => {
+                let mut response = error(StatusCode::UNAUTHORIZED, "missing or wrong caller token");
+                response
+                    .headers_mut()
+                    .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+                Err(Box::new(response))
+            }
+        }
+    }
+
     fn token_ok(&self, given: Option<&str>) -> bool {
         match (&self.token, given) {
             (None, Some(t)) => t == NO_TOKEN || t.is_empty(),
@@ -688,6 +997,246 @@ impl AppState {
         Ok(full)
     }
 
+    /// A checker for what `user` may read; `None` when no user is named.
+    /// Blocking (NSS).
+    ///
+    /// As root every request reads as someone: the user, or for callers
+    /// that name none the public user. The kernel then decides.
+    fn checker(&self, user: Option<&str>) -> Result<Option<access::Checker>, (StatusCode, String)> {
+        let Some(user) = user else {
+            return match &self.root {
+                None => Ok(None),
+                Some(RootMode {
+                    public: Some(id), ..
+                }) => Ok(Some(access::Checker::kernel(id.clone()))),
+                Some(_) => Err((
+                    StatusCode::FORBIDDEN,
+                    "this gateway reads as users and has no public_user for requests without one"
+                        .into(),
+                )),
+            };
+        };
+        match self.users.get(user) {
+            Ok(id) if self.root.is_some() => Ok(Some(access::Checker::kernel(id))),
+            Ok(id) => Ok(Some(access::Checker::new(id))),
+            Err(e @ access::UserRefused::Lookup(_)) => {
+                Err((StatusCode::SERVICE_UNAVAILABLE, format!("user {user}: {e}")))
+            }
+            Err(e) => Err((StatusCode::FORBIDDEN, format!("user {user}: {e}"))),
+        }
+    }
+
+    /// Whom to read files as for `user` (root mode), `None` otherwise.
+    /// Blocking (NSS).
+    fn reader(
+        &self,
+        user: Option<&str>,
+    ) -> Result<Option<Arc<access::Identity>>, (StatusCode, String)> {
+        Ok(self.checker(user)?.and_then(|c| c.reader()))
+    }
+
+    /// [`check_file`](Self::check_file), and with a user named, whether
+    /// that user may read the file. For a named user a missing file is
+    /// refused like an unreadable one, so the answer does not tell whether
+    /// a file the user cannot see exists. Blocking.
+    fn check_file_for(
+        &self,
+        path: &Path,
+        checker: Option<&mut access::Checker>,
+    ) -> Result<PathBuf, (StatusCode, String)> {
+        let Some(checker) = checker else {
+            return self.check_file(path);
+        };
+        let refused = |checker: &access::Checker| {
+            (
+                StatusCode::FORBIDDEN,
+                format!("user {} cannot read this file", checker.user().name),
+            )
+        };
+        // As root, even resolving the path happens as the user.
+        let found = checker
+            .run(|| self.check_file(path))
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        match found {
+            Ok(file) if checker.may_read(&file) => Ok(file),
+            Ok(_) => Err(refused(checker)),
+            Err((StatusCode::NOT_FOUND, _)) => Err(refused(checker)),
+            Err(other) => Err(other),
+        }
+    }
+
+    /// With a user named: whether the user may read every one of `files`
+    /// (canonical paths, such as an aggregate's inputs). Blocking.
+    fn check_inputs<'a>(
+        &self,
+        checker: Option<&mut access::Checker>,
+        files: impl IntoIterator<Item = &'a Path>,
+    ) -> Result<(), Rejection> {
+        let Some(checker) = checker else {
+            return Ok(());
+        };
+        let denied: Vec<FileProblem> = files
+            .into_iter()
+            .filter(|f| !checker.may_read(f))
+            .map(|f| FileProblem {
+                file: Some(f.display().to_string()),
+                reason: "not readable for this user".into(),
+            })
+            .collect();
+        if denied.is_empty() {
+            return Ok(());
+        }
+        Err((
+            StatusCode::FORBIDDEN,
+            format!(
+                "user {} cannot read {} of the files",
+                checker.user().name,
+                denied.len()
+            ),
+            denied,
+        ))
+    }
+
+    /// How long a new link lives. Local mode: as asked, else
+    /// `links.default_expiry`, at most `links.max_expiry`. Service mode: by
+    /// the caller's lifetimes for the class of link; never only for public
+    /// data, which the caller of this checks once it knows the data.
+    fn link_expiry(
+        &self,
+        who: &Who,
+        asked: Option<f64>,
+        shared: bool,
+    ) -> Result<Expiry, Box<Response>> {
+        let bad = |msg: String| Box::new(error(StatusCode::BAD_REQUEST, msg));
+        let asked = asked.map(Expiry::from_days).transpose().map_err(bad)?;
+        let (lifetimes, what) = match who {
+            Who::Local if shared => {
+                return Err(bad("shared links are for gateways in service mode".into()));
+            }
+            Who::Local => (
+                callers::Lifetimes {
+                    default: self.links.default_expiry,
+                    max: self.links.max_expiry,
+                },
+                "this gateway allows".to_string(),
+            ),
+            Who::Caller(c) if shared => match c.shared_links {
+                Some(lifetimes) => (
+                    lifetimes,
+                    format!("caller {} may make shared links for", c.name),
+                ),
+                None => {
+                    return Err(Box::new(error(
+                        StatusCode::FORBIDDEN,
+                        format!("caller {} may not make shared links", c.name),
+                    )));
+                }
+            },
+            Who::Caller(c) => (
+                c.user_links,
+                format!("caller {} may make links for", c.name),
+            ),
+        };
+        let expiry = asked.unwrap_or(lifetimes.default);
+        let service_never = expiry == Expiry::Never && matches!(who, Who::Caller(_));
+        if !service_never && !expiry.within(lifetimes.max) {
+            return Err(bad(format!(
+                "expiry {expiry} is longer than {what} ({})",
+                lifetimes.max
+            )));
+        }
+        Ok(expiry)
+    }
+
+    /// Whether a link of service mode still fits its caller: the caller is
+    /// still configured, the class of link still allowed, its lifetime
+    /// within the caller's current maximum (so lowering a maximum also
+    /// cuts off links made before). A link that never expires must still
+    /// lead to public data, which the caller of this checks.
+    fn link_still_valid(&self, claims: &Claims) -> Result<(), (StatusCode, &'static str)> {
+        let caller = claims
+            .k
+            .as_deref()
+            .and_then(|k| self.callers.get(k))
+            .ok_or((StatusCode::FORBIDDEN, "invalid link"))?;
+        if claims.e.is_none() {
+            return Ok(());
+        }
+        let lifetimes = if claims.s {
+            caller.shared_links.ok_or((
+                StatusCode::GONE,
+                "this link's caller may no longer make shared links",
+            ))?
+        } else {
+            caller.user_links
+        };
+        if !claims.lifetime_within(lifetimes.max) {
+            return Err((
+                StatusCode::GONE,
+                "this link outlives its caller's maximum expiry",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Root mode: whom a link of `user` (`None`: the public user) for
+    /// `linked` (a path, or an aggregate claim) reads as, after the kernel
+    /// confirmed, at most every `recheck`, that this identity still may
+    /// read it (the file, or every input of the aggregate). `None` outside
+    /// root mode. Blocking.
+    fn link_reader(
+        &self,
+        user: Option<&str>,
+        linked: &str,
+    ) -> Result<Option<Arc<access::Identity>>, (StatusCode, String)> {
+        let Some(root) = &self.root else {
+            return Ok(None);
+        };
+        let Some(mut checker) = self.checker(user)? else {
+            return Ok(None);
+        };
+        let key = (checker.user().uid, linked.to_string());
+        if root
+            .granted
+            .lock()
+            .get(&key)
+            .is_some_and(|at| at.elapsed() < root.recheck)
+        {
+            return Ok(checker.reader());
+        }
+        let name = checker.user().name.clone();
+        let refused = || {
+            (
+                StatusCode::FORBIDDEN,
+                format!("user {name} can no longer read this link's data"),
+            )
+        };
+        if let Some(id) = linked.strip_prefix(aggregates::LINK_CLAIM) {
+            let Some(aggregates) = &self.aggregates else {
+                return Err(refused());
+            };
+            if let Ok(Status::Ready(opened)) = aggregates.status(id) {
+                self.check_inputs(
+                    Some(&mut checker),
+                    opened.aggregate.files.iter().map(|f| f.path.as_path()),
+                )
+                .map_err(|_| refused())?;
+            } else {
+                // Not ready: serving answers that; nothing to grant yet.
+                return Ok(checker.reader());
+            }
+        } else {
+            self.check_file_for(Path::new(linked), Some(&mut checker))
+                .map_err(|_| refused())?;
+        }
+        let mut granted = root.granted.lock();
+        if granted.len() >= 100_000 {
+            granted.clear();
+        }
+        granted.insert(key, Instant::now());
+        Ok(checker.reader())
+    }
+
     /// The link key, if links are enabled.
     fn link_key(&self) -> Result<&LinkKey, (StatusCode, String)> {
         self.links.key.as_ref().ok_or((
@@ -706,6 +1255,121 @@ impl AppState {
 )]
 async fn healthz() -> &'static str {
     "ok"
+}
+
+/// Refuses peers outside `allow_from`, before anything else looks at the
+/// request. The TCP peer counts, never a forwarded-for header.
+async fn allow_peers(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if state.allow_from.is_empty() {
+        return next.run(request).await;
+    }
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<net::PeerAddr>>()
+        .map(|c| c.0.0.ip());
+    match peer {
+        Some(ip) if net::allowed(&state.allow_from, ip) => next.run(request).await,
+        _ => {
+            let reason = "not allowed from this address";
+            if !state.callers.is_empty() {
+                let note = audit::Note::default();
+                note.event("connect");
+                note.path(request.uri().path());
+                if let Some(line) = note.line(links::now(), peer, 403, Some(reason)) {
+                    state.audit.write(&line, true);
+                }
+            }
+            error(StatusCode::FORBIDDEN, reason)
+        }
+    }
+}
+
+/// Set up reading as users (root mode).
+fn root_mode(settings: &RootSettings, callers: &Callers, min_uid: u32) -> anyhow::Result<RootMode> {
+    anyhow::ensure!(
+        !callers.is_empty(),
+        "as root only in service mode: every file is then read as the user a caller names"
+    );
+    fsid::init().map_err(|e| anyhow::anyhow!("cannot read as users: {e}"))?;
+    let public = match &settings.public_user {
+        None => None,
+        Some(name) => Some(
+            access::Users::new(min_uid)
+                .get(name)
+                .map_err(|e| anyhow::anyhow!("public_user {name}: {e}"))?,
+        ),
+    };
+    if public.is_none()
+        && let Some(caller) = callers
+            .names()
+            .find(|n| callers.get(n).is_some_and(|c| !c.per_user))
+    {
+        anyhow::bail!(
+            "caller {caller} names no users (per_user = false): as root, set [root] public_user \
+             to the account its requests read as"
+        );
+    }
+    Ok(RootMode {
+        public,
+        recheck: settings.recheck,
+        granted: Default::default(),
+    })
+}
+
+/// Run `f` reading as `reader` (root mode), or as the gateway.
+fn read_as<T>(
+    reader: &Option<Arc<access::Identity>>,
+    f: impl FnOnce() -> T,
+) -> Result<T, (StatusCode, String)> {
+    match reader {
+        None => Ok(f()),
+        Some(id) => fsid::as_user(id, f).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("reading as {}: {e}", id.name),
+            )
+        }),
+    }
+}
+
+/// Gives every request an audit note for its handler to fill, and in
+/// service mode writes it once the response is known.
+async fn audit_requests(
+    State(state): State<Arc<AppState>>,
+    mut request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let note = audit::Note::default();
+    request.extensions_mut().insert(note.clone());
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<net::PeerAddr>>()
+        .map(|c| c.0.0.ip());
+    let response = next.run(request).await;
+    if !state.callers.is_empty() {
+        let reason = response
+            .extensions()
+            .get::<audit::ErrorMessage>()
+            .map(|m| m.0.as_str());
+        let status = response.status();
+        if let Some(line) = note.line(links::now(), peer, status.as_u16(), reason) {
+            state.audit.write(&line, !status.is_success());
+        }
+    }
+    response
+}
+
+/// Routes of local mode, answered in service mode.
+async fn not_in_service_mode() -> Response {
+    error(
+        StatusCode::NOT_FOUND,
+        "not available on this gateway (service mode): data is read through signed links, \
+         /s/{link}/{profile}/{name}.zarr, which its callers create",
+    )
 }
 
 async fn openapi() -> Response {
@@ -826,7 +1490,7 @@ async fn zarr_path(
     } else {
         return unauthorized();
     };
-    serve_key(state, profile, file, key, access, method, headers).await
+    serve_key(state, profile, file, key, access, None, method, headers).await
 }
 
 /// A Zarr v2 key of a file, opened through a signed link.
@@ -874,15 +1538,26 @@ async fn link_path(
         },
         Err((status, msg)) => return error(status, msg),
     };
+    let service = !state.callers.is_empty();
+    // Service mode serves only links its callers made (v2), not ones made
+    // in local mode with the same key.
+    if service && claims.v != 2 {
+        return error(StatusCode::FORBIDDEN, "invalid link");
+    }
     if claims.expired(links::now()) {
         return error(StatusCode::GONE, "this link has expired");
     }
-    if !claims.lifetime_within(state.links.max_expiry) {
+    if service {
+        if let Err((status, msg)) = state.link_still_valid(&claims) {
+            return error(status, msg);
+        }
+    } else if !claims.lifetime_within(state.links.max_expiry) {
         return error(
             StatusCode::GONE,
             "this link outlives the gateway's maximum expiry",
         );
     }
+
     let rest = rest.strip_suffix('/').unwrap_or(&rest);
     let (name, key) = rest.split_once('/').unwrap_or((rest, ""));
     if !name.ends_with(".zarr") {
@@ -891,7 +1566,24 @@ async fn link_path(
             "expected /s/{link}/{profile}/{name}.zarr/{key}",
         );
     }
-    let access = Access::Link { expires: claims.e };
+    let access = Access::Link {
+        expires: claims.e,
+        public_only: service && claims.e.is_none(),
+    };
+    // Root mode: read as the link's user, the kernel having said yes.
+    let reader = if state.root.is_some() {
+        let state2 = state.clone();
+        let (user, linked) = (claims.u.clone(), claims.p.clone());
+        match tokio::task::spawn_blocking(move || state2.link_reader(user.as_deref(), &linked))
+            .await
+        {
+            Ok(Ok(reader)) => reader,
+            Ok(Err((status, msg))) => return error(status, msg),
+            Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        }
+    } else {
+        None
+    };
     if let Some(id) = claims.p.strip_prefix(aggregates::LINK_CLAIM) {
         let id = id.to_string();
         return serve_aggregate(
@@ -900,6 +1592,7 @@ async fn link_path(
             profile,
             key.to_string(),
             Some(access),
+            reader,
             method,
             headers,
         )
@@ -909,12 +1602,26 @@ async fn link_path(
         Ok(file) => file,
         Err((status, msg)) => return error(status, format!("linked file: {msg}")),
     };
+    if matches!(
+        access,
+        Access::Link {
+            public_only: true,
+            ..
+        }
+    ) && !state.is_public(&file)
+    {
+        return error(
+            StatusCode::GONE,
+            "this link outlives the data's public prefix",
+        );
+    }
     serve_key(
         state,
         profile,
         file,
         key.to_string(),
         access,
+        reader,
         method,
         headers,
     )
@@ -936,6 +1643,15 @@ struct LinkRequest {
     #[serde(default)]
     #[schema(example = 7.0)]
     expires: Option<f64>,
+    /// Service mode: the user the link is for. Required from callers that
+    /// work for users, refused from others and in local mode.
+    #[serde(default)]
+    #[schema(example = "k204230")]
+    user: Option<String>,
+    /// Service mode: a shared link, meant to be passed on, with the
+    /// caller's lifetimes for shared links (if it may make them at all).
+    #[serde(default)]
+    shared: bool,
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -958,8 +1674,9 @@ struct LinkResponse {
 #[utoipa::path(
     post,
     path = "/api/links",
+    security((), ("caller" = [])),
     tag = "links",
-    params(("token" = String, Query, description = "Access token; `-` when started with `--no-token`")),
+    params(("token" = String, Query, description = "Local mode: the access token (`-` with `--no-token`); service mode: leave out and send `Authorization: Bearer`")),
     request_body = LinkRequest,
     responses(
         (status = 200, description = "The link; URL paths are relative to the gateway", body = LinkResponse),
@@ -975,56 +1692,95 @@ or it cannot be parsed"),
 async fn create_link(
     State(state): State<Arc<AppState>>,
     Query(query): Query<std::collections::HashMap<String, String>>,
+    headers: HeaderMap,
+    Extension(note): Extension<audit::Note>,
     axum::Json(request): axum::Json<LinkRequest>,
 ) -> Response {
-    if !state.token_ok(query.get("token").map(String::as_str)) {
-        return unauthorized();
+    note.event("link");
+    note.user(request.user.as_deref());
+    if let Some(path) = &request.path {
+        note.path(path);
     }
+    if let Some(id) = &request.aggregate {
+        note.aggregate(id);
+    }
+    let who = match state.authorize(&headers, &query) {
+        Ok(who) => who,
+        Err(response) => return *response,
+    };
+    who.note(&note);
+    let user = match who.user(request.user.as_deref()) {
+        Ok(user) => user,
+        Err(response) => return *response,
+    };
     let key = match state.link_key() {
         Ok(key) => key,
         Err((status, msg)) => return error(status, msg),
     };
-    let expiry = match request.expires.map(Expiry::from_days) {
-        None => state.links.default_expiry,
-        Some(Ok(e)) => e,
-        Some(Err(msg)) => return error(StatusCode::BAD_REQUEST, msg),
+    let expiry = match state.link_expiry(&who, request.expires, request.shared) {
+        Ok(expiry) => expiry,
+        Err(response) => return *response,
     };
-    if !expiry.within(state.links.max_expiry) {
-        return error(
-            StatusCode::BAD_REQUEST,
-            format!(
-                "expiry {expiry} is longer than this gateway allows ({})",
-                state.links.max_expiry
-            ),
-        );
+    if request.shared {
+        note.shared();
     }
+    let shared = request.shared;
     if let Some(id) = request.aggregate.as_deref() {
         if request.path.is_some() {
             return error(StatusCode::BAD_REQUEST, "give path or aggregate, not both");
         }
-        return link_aggregate(&state, key, id, expiry).await;
+        let link = NewLink {
+            expiry,
+            who: &who,
+            user: user.as_deref(),
+            shared,
+        };
+        return link_aggregate(&state, key, id, link, &note).await;
     }
-    let Some(path) = request.path.as_deref() else {
+    let Some(path) = request.path.clone() else {
         return error(StatusCode::BAD_REQUEST, "give path or aggregate");
     };
-    let file = match state.check_file(Path::new(path)) {
-        Ok(file) => file,
-        Err((status, msg)) => return error(status, msg),
+    let state2 = state.clone();
+    let user2 = user.clone();
+    let checked = tokio::task::spawn_blocking(move || {
+        let mut checker = state2.checker(user2.as_deref())?;
+        let file = state2.check_file_for(Path::new(&path), checker.as_mut())?;
+        Ok::<_, (StatusCode, String)>((file, checker.and_then(|c| c.reader())))
+    })
+    .await;
+    let (file, reader) = match checked {
+        Ok(Ok(found)) => found,
+        Ok(Err((status, msg))) => return error(status, msg),
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     // Only link files the gateway can actually serve.
     let state2 = state.clone();
     let file2 = file.clone();
-    match tokio::task::spawn_blocking(move || state2.cache.get(&file2).map(|_| ())).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
+    let opened = tokio::task::spawn_blocking(move || {
+        read_as(&reader, || state2.cache.get(&file2).map(|_| ()))
+    })
+    .await;
+    match opened {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(e))) => {
             return error(
                 dataset_status(&e, StatusCode::UNPROCESSABLE_ENTITY),
                 e.to_string(),
             );
         }
+        Ok(Err((status, msg))) => return error(status, msg),
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
-    let claims = Claims::new(&file, links::now(), expiry);
+    if expiry == Expiry::Never && !state.callers.is_empty() && !state.is_public(&file) {
+        return never_only_public();
+    }
+    let claims = who.claims(
+        Claims::new(&file, links::now(), expiry),
+        user.as_deref(),
+        shared,
+    );
+    note.path(&file.display().to_string());
+    note.expires_at(claims.e);
     let link = key.sign(&claims);
     let (browser, python) = link_urls(&link, &file);
     axum::Json(LinkResponse {
@@ -1036,47 +1792,90 @@ async fn create_link(
     .into_response()
 }
 
+/// What a new link is to be.
+struct NewLink<'a> {
+    expiry: Expiry,
+    who: &'a Who,
+    user: Option<&'a str>,
+    shared: bool,
+}
+
 /// A signed link to a built aggregate. The aggregate is kept at least as
 /// long as the link lives.
 async fn link_aggregate(
     state: &Arc<AppState>,
     key: &LinkKey,
     id: &str,
-    expiry: Expiry,
+    link: NewLink<'_>,
+    note: &audit::Note,
 ) -> Response {
+    let NewLink {
+        expiry,
+        who,
+        user,
+        shared,
+    } = link;
     let Some(aggregates) = state.aggregates.clone() else {
         return aggregates_off();
     };
     if !aggregates::is_id(id) {
         return error(StatusCode::NOT_FOUND, "no such aggregate");
     }
-    let claims = Claims::new(
-        Path::new(&format!("{}{id}", aggregates::LINK_CLAIM)),
-        links::now(),
-        expiry,
+    let claims = who.claims(
+        Claims::new(
+            Path::new(&format!("{}{id}", aggregates::LINK_CLAIM)),
+            links::now(),
+            expiry,
+        ),
+        user,
+        shared,
     );
+    let never_needs_public = expiry == Expiry::Never && !state.callers.is_empty();
     let until = claims
         .e
         .map(|e| std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(e));
     let id = id.to_string();
     let id2 = id.clone();
-    let status = tokio::task::spawn_blocking(move || {
-        let status = aggregates.status(&id2);
-        if matches!(status, Ok(Status::Ready(_))) {
-            aggregates.keep_until(&id2, until);
+    let state2 = state.clone();
+    let user = user.map(str::to_string);
+    // Ids are shared by everyone who asks for the same files, so the
+    // user's access to the inputs is checked here too, not only when the
+    // aggregate was built (perhaps for someone else).
+    let status = tokio::task::spawn_blocking(move || -> Result<(), Box<Response>> {
+        let status = aggregates
+            .status(&id2)
+            .map_err(|e| Box::new(error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())))?;
+        match status {
+            Status::Ready(opened) => {
+                if never_needs_public && !opened.public {
+                    return Err(Box::new(never_only_public()));
+                }
+                let mut checker = state2
+                    .checker(user.as_deref())
+                    .map_err(|(status, msg)| Box::new(error(status, msg)))?;
+                state2
+                    .check_inputs(
+                        checker.as_mut(),
+                        opened.aggregate.files.iter().map(|f| f.path.as_path()),
+                    )
+                    .map_err(|r| Box::new(reject(r)))?;
+                aggregates.keep_until(&id2, until);
+                Ok(())
+            }
+            Status::Building { .. } => Err(Box::new(error(
+                StatusCode::CONFLICT,
+                "the aggregate is still building",
+            ))),
+            _ => Err(Box::new(error(StatusCode::NOT_FOUND, "no such aggregate"))),
         }
-        status
     })
     .await;
     match status {
-        Ok(Ok(Status::Ready(_))) => {}
-        Ok(Ok(Status::Building { .. })) => {
-            return error(StatusCode::CONFLICT, "the aggregate is still building");
-        }
-        Ok(Ok(_)) => return error(StatusCode::NOT_FOUND, "no such aggregate"),
-        Ok(Err(e)) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Ok(Ok(())) => {}
+        Ok(Err(response)) => return *response,
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
+    note.expires_at(claims.e);
     let link = key.sign(&claims);
     axum::Json(LinkResponse {
         browser: format!("/s/{link}/browser/{id}.zarr"),
@@ -1085,6 +1884,13 @@ async fn link_aggregate(
         expires_at: claims.e,
     })
     .into_response()
+}
+
+fn never_only_public() -> Response {
+    error(
+        StatusCode::BAD_REQUEST,
+        "links that never expire are only made for data under a public prefix",
+    )
 }
 
 fn aggregates_off() -> Response {
@@ -1114,6 +1920,10 @@ struct AggregateRequest {
     #[serde(default = "default_concat_dim")]
     #[schema(example = "time")]
     concat_dim: String,
+    /// Service mode: the user the request is for (see `POST /api/links`).
+    #[serde(default)]
+    #[schema(example = "k204230")]
+    user: Option<String>,
 }
 
 fn default_concat_dim() -> String {
@@ -1307,7 +2117,11 @@ fn reject((status, message, mut errors): Rejection) -> Response {
     if more > 0 {
         body["more_errors"] = json!(more);
     }
-    (status, axum::Json(body)).into_response()
+    let mut response = (status, axum::Json(body)).into_response();
+    response
+        .extensions_mut()
+        .insert(audit::ErrorMessage(message));
+    response
 }
 
 /// What one entry of a request found: a file, a pattern or an exclusion.
@@ -1728,8 +2542,9 @@ const MOST_GROUPS: usize = 1000;
 #[utoipa::path(
     post,
     path = "/api/aggregates",
+    security((), ("caller" = [])),
     tag = "aggregates",
-    params(("token" = String, Query, description = "Access token; `-` when started with `--no-token`")),
+    params(("token" = String, Query, description = "Local mode: the access token (`-` with `--no-token`); service mode: leave out and send `Authorization: Bearer`")),
     request_body = AggregateRequest,
     responses(
         (status = 201, description = "A build started; `Location` is the status URL", body = AggregateStatus),
@@ -1745,14 +2560,32 @@ const MOST_GROUPS: usize = 1000;
 async fn create_aggregate(
     State(state): State<Arc<AppState>>,
     Query(query): Query<std::collections::HashMap<String, String>>,
+    headers: HeaderMap,
+    Extension(note): Extension<audit::Note>,
     axum::Json(request): axum::Json<AggregateRequest>,
 ) -> Response {
-    if !state.token_ok(query.get("token").map(String::as_str)) {
-        return unauthorized();
-    }
+    note.event("aggregate");
+    note.user(request.user.as_deref());
+    let who = match state.authorize(&headers, &query) {
+        Ok(who) => who,
+        Err(response) => return *response,
+    };
+    who.note(&note);
+    let user = match who.user(request.user.as_deref()) {
+        Ok(user) => user,
+        Err(response) => return *response,
+    };
     let Some(aggregates) = state.aggregates.clone() else {
         return aggregates_off();
     };
+    // Matching a pattern lists directories as the gateway's account, which
+    // would tell the user names of files they may not see.
+    if user.is_some() && request.patterns.iter().any(|p| !p.is_empty()) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "patterns are not taken with a user: send the files (`files`, `!` exclusions allowed)",
+        );
+    }
     if request.concat_dim.is_empty() || request.concat_dim.contains('/') {
         return error(
             StatusCode::BAD_REQUEST,
@@ -1761,17 +2594,33 @@ async fn create_aggregate(
     }
     let runtime = tokio::runtime::Handle::current();
     let state2 = state.clone();
+    let note2 = note.clone();
     let result =
         tokio::task::spawn_blocking(move || -> Result<(String, bool, Status), Box<Response>> {
             let max = aggregates.settings.max_files;
-            let files = state2
-                .expand(&request.files, &request.patterns, max)
+            let mut checker = state2
+                .checker(user.as_deref())
+                .map_err(|(status, msg)| Box::new(error(status, msg)))?;
+            // As root, finding the files happens as the user (or the
+            // public user) too.
+            let expand = || state2.expand(&request.files, &request.patterns, max);
+            let expanded = match &checker {
+                Some(c) => c.run(expand).map_err(|e| {
+                    Box::new(error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+                })?,
+                None => expand(),
+            };
+            let files = expanded.map_err(|r| Box::new(reject(r)))?;
+            note2.files(&files);
+            state2
+                .check_inputs(checker.as_mut(), files.iter().map(PathBuf::as_path))
                 .map_err(|r| Box::new(reject(r)))?;
             let internal = |e: zarr_gateway_core::Error| {
                 Box::new(error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
             };
+            let reader = checker.and_then(|c| c.reader());
             let (id, started) = aggregates
-                .request(files, request.concat_dim, &runtime)
+                .request(files, request.concat_dim, &runtime, reader)
                 .map_err(internal)?;
             let status = aggregates.status(&id).map_err(internal)?;
             Ok((id, started, status))
@@ -1782,6 +2631,7 @@ async fn create_aggregate(
         Ok(Err(response)) => return *response,
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
+    note.id(&id);
     let Some(body) = AggregateStatus::new(&id, &status) else {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "the aggregate vanished");
     };
@@ -1808,7 +2658,7 @@ async fn create_aggregate(
     post,
     path = "/api/patterns",
     tag = "aggregates",
-    params(("token" = String, Query, description = "Access token; `-` when started with `--no-token`")),
+    params(("token" = String, Query, description = "Local mode: the access token (`-` with `--no-token`); service mode: leave out and send `Authorization: Bearer`")),
     request_body = PreviewRequest,
     responses(
         (status = 200, description = "What each entry matches", body = Preview),
@@ -1820,11 +2670,13 @@ async fn create_aggregate(
 async fn preview_patterns(
     State(state): State<Arc<AppState>>,
     Query(query): Query<std::collections::HashMap<String, String>>,
+    headers: HeaderMap,
     axum::Json(request): axum::Json<PreviewRequest>,
 ) -> Response {
-    if !state.token_ok(query.get("token").map(String::as_str)) {
-        return unauthorized();
-    }
+    let _who = match state.authorize(&headers, &query) {
+        Ok(who) => who,
+        Err(response) => return *response,
+    };
     let Some(aggregates) = state.aggregates.clone() else {
         return aggregates_off();
     };
@@ -1843,10 +2695,11 @@ async fn preview_patterns(
 #[utoipa::path(
     get,
     path = "/api/aggregates/{id}",
+    security((), ("caller" = [])),
     tag = "aggregates",
     params(
         ("id" = String, Path, description = "As returned by `POST /api/aggregates`"),
-        ("token" = String, Query, description = "Access token; `-` when started with `--no-token`"),
+        ("token" = String, Query, description = "Local mode: the access token (`-` with `--no-token`); service mode: leave out and send `Authorization: Bearer`"),
     ),
     responses(
         (status = 200, description = "`building` with `files_read`, `ready` with dimensions and \
@@ -1861,10 +2714,16 @@ async fn aggregate_status(
     State(state): State<Arc<AppState>>,
     UrlPath(id): UrlPath<String>,
     Query(query): Query<std::collections::HashMap<String, String>>,
+    headers: HeaderMap,
+    Extension(note): Extension<audit::Note>,
 ) -> Response {
-    if !state.token_ok(query.get("token").map(String::as_str)) {
-        return unauthorized();
-    }
+    note.refusals("aggregate-status");
+    note.aggregate(&id);
+    let who = match state.authorize(&headers, &query) {
+        Ok(who) => who,
+        Err(response) => return *response,
+    };
+    who.note(&note);
     let Some(aggregates) = state.aggregates.clone() else {
         return aggregates_off();
     };
@@ -1920,6 +2779,10 @@ struct ComputedRequest {
     /// Only `mean` for now.
     #[serde(default)]
     stat: Option<String>,
+    /// Service mode: the user the request is for (see `POST /api/links`).
+    #[serde(default)]
+    #[schema(example = "k204230")]
+    user: Option<String>,
 }
 
 /// Where a computation stands.
@@ -2062,12 +2925,15 @@ type Source = (
 );
 
 impl AppState {
-    /// The aggregate or file a computation reads. Blocking.
+    /// The aggregate or file a computation reads, if `user` (when named)
+    /// may read all of it. Blocking.
     fn compute_source(
         &self,
         aggregate: Option<&str>,
         path: Option<&str>,
+        user: Option<&str>,
     ) -> Result<Source, (StatusCode, String)> {
+        let mut checker = self.checker(user)?;
         match (aggregate, path) {
             (Some(_), Some(_)) => Err((
                 StatusCode::BAD_REQUEST,
@@ -2084,12 +2950,19 @@ impl AppState {
                     return Err(missing());
                 }
                 match aggregates.status(id) {
-                    Ok(Status::Ready(opened)) => Ok((
-                        opened.loaded.clone(),
-                        format!("aggregate:{id}"),
-                        Some(opened),
-                        format!("aggregate {id}"),
-                    )),
+                    Ok(Status::Ready(opened)) => {
+                        self.check_inputs(
+                            checker.as_mut(),
+                            opened.aggregate.files.iter().map(|f| f.path.as_path()),
+                        )
+                        .map_err(|(status, msg, _)| (status, msg))?;
+                        Ok((
+                            opened.loaded.clone(),
+                            format!("aggregate:{id}"),
+                            Some(opened),
+                            format!("aggregate {id}"),
+                        ))
+                    }
                     Ok(Status::Building { .. }) => Err((
                         StatusCode::CONFLICT,
                         "the aggregate is still being built".into(),
@@ -2102,8 +2975,9 @@ impl AppState {
                 }
             }
             (None, Some(path)) => {
-                let file = self.check_file(Path::new(path))?;
-                let loaded = self.cache.get(&file).map_err(|e| {
+                let file = self.check_file_for(Path::new(path), checker.as_mut())?;
+                let reader = checker.as_ref().and_then(access::Checker::reader);
+                let loaded = read_as(&reader, || self.cache.get(&file))?.map_err(|e| {
                     (
                         dataset_status(&e, StatusCode::UNPROCESSABLE_ENTITY),
                         e.to_string(),
@@ -2138,8 +3012,9 @@ impl AppState {
 #[utoipa::path(
     post,
     path = "/api/computed",
+    security((), ("caller" = [])),
     tag = "computed",
-    params(("token" = String, Query, description = "Access token; `-` when started with `--no-token`")),
+    params(("token" = String, Query, description = "Local mode: the access token (`-` with `--no-token`); service mode: leave out and send `Authorization: Bearer`")),
     request_body = ComputedRequest,
     responses(
         (status = 201, description = "A computation started; `Location` is the status URL", body = ComputedStatus),
@@ -2156,11 +3031,27 @@ impl AppState {
 async fn create_computed(
     State(state): State<Arc<AppState>>,
     Query(query): Query<std::collections::HashMap<String, String>>,
+    headers: HeaderMap,
+    Extension(note): Extension<audit::Note>,
     axum::Json(request): axum::Json<ComputedRequest>,
 ) -> Response {
-    if !state.token_ok(query.get("token").map(String::as_str)) {
-        return unauthorized();
+    note.event("computed");
+    note.user(request.user.as_deref());
+    if let Some(path) = &request.path {
+        note.path(path);
     }
+    if let Some(id) = &request.aggregate {
+        note.aggregate(id);
+    }
+    let who = match state.authorize(&headers, &query) {
+        Ok(who) => who,
+        Err(response) => return *response,
+    };
+    who.note(&note);
+    let user = match who.user(request.user.as_deref()) {
+        Ok(user) => user,
+        Err(response) => return *response,
+    };
     let Some(aggregates) = state.aggregates.clone() else {
         return aggregates_off();
     };
@@ -2210,7 +3101,11 @@ async fn create_computed(
     let result =
         tokio::task::spawn_blocking(move || -> Result<(String, bool, Status), Box<Response>> {
             let (loaded, key, opened, source) = state2
-                .compute_source(request.aggregate.as_deref(), request.path.as_deref())
+                .compute_source(
+                    request.aggregate.as_deref(),
+                    request.path.as_deref(),
+                    user.as_deref(),
+                )
                 .map_err(|(status, msg)| Box::new(error(status, msg)))?;
             let plan = compute::plan(&loaded.dataset, &wanted).map_err(|problems| {
                 let errors = problems
@@ -2262,8 +3157,12 @@ async fn create_computed(
             let id = aggregates::computed_id(&key, &wanted);
             let (steps, what) = (plan.steps, plan.description.clone());
             drop(plan);
-            let started =
-                aggregates.compute(&id, loaded, wanted, files, source, steps, what, &runtime);
+            let reader = state2
+                .reader(user.as_deref())
+                .map_err(|(s, m)| Box::new(error(s, m)))?;
+            let started = aggregates.compute(
+                &id, loaded, wanted, files, source, steps, what, &runtime, reader,
+            );
             let status = aggregates.status(&id).map_err(|e| {
                 Box::new(error(
                     dataset_status(&e, StatusCode::INTERNAL_SERVER_ERROR),
@@ -2278,6 +3177,7 @@ async fn create_computed(
         Ok(Err(response)) => return *response,
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
+    note.id(&id);
     let Some(body) = ComputedStatus::new(&id, &status) else {
         return error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2300,10 +3200,11 @@ async fn create_computed(
 #[utoipa::path(
     get,
     path = "/api/computed/{id}",
+    security((), ("caller" = [])),
     tag = "computed",
     params(
         ("id" = String, Path, description = "As returned by `POST /api/computed`"),
-        ("token" = String, Query, description = "Access token; `-` when started with `--no-token`"),
+        ("token" = String, Query, description = "Local mode: the access token (`-` with `--no-token`); service mode: leave out and send `Authorization: Bearer`"),
     ),
     responses(
         (status = 200, description = "`computing` with `steps_read`, `ready` with dimensions, \
@@ -2319,10 +3220,16 @@ async fn computed_status(
     State(state): State<Arc<AppState>>,
     UrlPath(id): UrlPath<String>,
     Query(query): Query<std::collections::HashMap<String, String>>,
+    headers: HeaderMap,
+    Extension(note): Extension<audit::Note>,
 ) -> Response {
-    if !state.token_ok(query.get("token").map(String::as_str)) {
-        return unauthorized();
-    }
+    note.refusals("computed-status");
+    note.aggregate(&id);
+    let who = match state.authorize(&headers, &query) {
+        Ok(who) => who,
+        Err(response) => return *response,
+    };
+    who.note(&note);
     let Some(aggregates) = state.aggregates.clone() else {
         return aggregates_off();
     };
@@ -2358,11 +3265,13 @@ async fn computed_status(
 #[utoipa::path(
     get,
     path = "/api/computed/offer",
+    security((), ("caller" = [])),
     tag = "computed",
     params(
-        ("token" = String, Query, description = "Access token; `-` when started with `--no-token`"),
+        ("token" = String, Query, description = "Local mode: the access token (`-` with `--no-token`); service mode: leave out and send `Authorization: Bearer`"),
         ("aggregate" = Option<String>, Query, description = "Id of a joined or computed store"),
         ("path" = Option<String>, Query, description = "Or the absolute path of a file"),
+        ("user" = Option<String>, Query, description = "Service mode: the user the request is for"),
     ),
     responses(
         (status = 200, description = "`time` and `variables`", body = Object),
@@ -2374,15 +3283,32 @@ async fn computed_status(
 async fn computed_offer(
     State(state): State<Arc<AppState>>,
     Query(query): Query<std::collections::HashMap<String, String>>,
+    headers: HeaderMap,
+    Extension(note): Extension<audit::Note>,
 ) -> Response {
-    if !state.token_ok(query.get("token").map(String::as_str)) {
-        return unauthorized();
+    note.event("offer");
+    note.user(query.get("user").map(String::as_str));
+    if let Some(path) = query.get("path") {
+        note.path(path);
     }
+    if let Some(id) = query.get("aggregate") {
+        note.aggregate(id);
+    }
+    let who = match state.authorize(&headers, &query) {
+        Ok(who) => who,
+        Err(response) => return *response,
+    };
+    who.note(&note);
+    let user = match who.user(query.get("user").map(String::as_str)) {
+        Ok(user) => user,
+        Err(response) => return *response,
+    };
     let result = tokio::task::spawn_blocking(move || {
         state
             .compute_source(
                 query.get("aggregate").map(String::as_str),
                 query.get("path").map(String::as_str),
+                user.as_deref(),
             )
             .map(|(loaded, ..)| compute::offer(&loaded.dataset))
     })
@@ -2453,6 +3379,7 @@ async fn aggregate_path(
         profile,
         key.to_string(),
         access,
+        None,
         method,
         headers,
     )
@@ -2461,12 +3388,14 @@ async fn aggregate_path(
 
 /// Serve `key` of the aggregate `id`. `access` says how the caller got in;
 /// `None`: only if all its files are public, and without saying why not.
+#[allow(clippy::too_many_arguments)]
 async fn serve_aggregate(
     state: &Arc<AppState>,
     id: String,
     profile: Profile,
     key: String,
     access: Option<Access>,
+    reader: Option<Arc<access::Identity>>,
     method: Method,
     headers: HeaderMap,
 ) -> Response {
@@ -2509,13 +3438,29 @@ async fn serve_aggregate(
             return error(StatusCode::NOT_FOUND, "no such aggregate; ask for it again");
         }
     };
+    if matches!(
+        access,
+        Some(Access::Link {
+            public_only: true,
+            ..
+        })
+    ) && !opened.public
+    {
+        return error(
+            StatusCode::GONE,
+            "this link outlives the data's public prefix",
+        );
+    }
     let access = match access {
         Some(access) => access,
         None if opened.public => Access::Public,
         None => return unauthorized(),
     };
     let loaded = opened.loaded.clone();
-    serve_with(profile, key, access, method, headers, move || Ok(loaded)).await
+    serve_with(profile, key, access, reader, method, headers, move || {
+        Ok(loaded)
+    })
+    .await
 }
 
 /// Who may read a response, which decides its `Cache-Control`.
@@ -2526,7 +3471,12 @@ enum Access {
     /// Under a public prefix.
     Public,
     /// Through a signed link; caches must not keep it past the expiry.
-    Link { expires: Option<u64> },
+    /// `public_only`: a link of service mode that never expires, valid only
+    /// while its data is public.
+    Link {
+        expires: Option<u64>,
+        public_only: bool,
+    },
 }
 
 impl Access {
@@ -2535,7 +3485,7 @@ impl Access {
         match self {
             Self::Private => format!("private, max-age={max_age}"),
             Self::Public => format!("public, max-age={max_age}"),
-            Self::Link { expires } => {
+            Self::Link { expires, .. } => {
                 let left = expires.map_or(max_age, |e| e.saturating_sub(links::now()));
                 format!("public, max-age={}", max_age.min(left))
             }
@@ -2558,16 +3508,21 @@ struct Served {
 type Lookup = Result<Option<Served>, (StatusCode, String)>;
 
 fn error(status: StatusCode, msg: impl Into<String>) -> Response {
-    (status, msg.into()).into_response()
+    let msg = msg.into();
+    let mut response = (status, msg.clone()).into_response();
+    response.extensions_mut().insert(audit::ErrorMessage(msg));
+    response
 }
 
 /// Serve `key` of the dataset in `path`; an empty key is `.zmetadata`.
+#[allow(clippy::too_many_arguments)]
 async fn serve_key(
     state: Arc<AppState>,
     profile: Profile,
     path: PathBuf,
     key: String,
     access: Access,
+    reader: Option<Arc<access::Identity>>,
     method: Method,
     headers: HeaderMap,
 ) -> Response {
@@ -2579,7 +3534,7 @@ async fn serve_key(
             )
         })
     };
-    serve_with(profile, key, access, method, headers, load).await
+    serve_with(profile, key, access, reader, method, headers, load).await
 }
 
 /// Serve `key` of the dataset `load` gives (a file or an aggregate); an
@@ -2588,6 +3543,7 @@ async fn serve_with<L>(
     profile: Profile,
     key: String,
     access: Access,
+    reader: Option<Arc<access::Identity>>,
     method: Method,
     headers: HeaderMap,
     load: L,
@@ -2600,7 +3556,22 @@ where
     } else {
         key
     };
+    // As root, everything that opens files (a dataset, an aggregate's
+    // inputs) happens as `reader`.
     let result = tokio::task::spawn_blocking(move || -> Lookup {
+        read_as(&reader, move || lookup(profile, &key, load)).and_then(|found| found)
+    })
+    .await;
+    serve_found(result, access, method, headers)
+}
+
+/// Find `key` in the dataset `load` gives. Blocking.
+fn lookup<L>(profile: Profile, key: &str, load: L) -> Lookup
+where
+    L: FnOnce() -> Result<Arc<cache::Loaded>, (StatusCode, String)>,
+{
+    let key = key.to_string();
+    {
         let loaded = load()?;
         let view = loaded.view(profile);
         let etag = format!("\"{}-{}-{}\"", loaded.identity.tag(), profile, key);
@@ -2637,8 +3608,16 @@ where
                 format!("{array_name}/{chunk_key}: {e}"),
             )),
         }
-    })
-    .await;
+    }
+}
+
+/// The response for what [`lookup`] found.
+fn serve_found(
+    result: Result<Lookup, tokio::task::JoinError>,
+    access: Access,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
     let Served {
         body,
         content_type,
@@ -2766,6 +3745,11 @@ mod tests {
             roots: roots.iter().map(|r| Root::new(r).unwrap()).collect(),
             public: Vec::new(),
             token: token.map(str::to_string),
+            callers: Callers::default(),
+            users: access::Users::new(1000),
+            audit: audit::Sink::Memory(Default::default()),
+            allow_from: Vec::new(),
+            root: None,
             links: Links {
                 key: None,
                 default_expiry: Expiry::Days(7.0),
@@ -3123,6 +4107,157 @@ mod tests {
         assert!(router(config(None)).is_err());
         assert!(router(config(Some(vec![1; 8]))).is_err());
         assert!(router(config(Some(vec![1; 32]))).is_ok());
+    }
+
+    fn two_callers() -> Callers {
+        let caller = |name: &str, tokens: &[&str]| {
+            callers::Caller::new(
+                name,
+                tokens.iter().map(|t| callers::hash_token(t)).collect(),
+            )
+        };
+        Callers::new(vec![
+            caller("freva-a", &["zgc_a1", "zgc_a2"]),
+            caller("freva-b", &["zgc_b"]),
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn service_mode_needs_links_and_no_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = |token: Option<&str>, key: Option<Vec<u8>>| Config {
+            roots: vec![dir.path().to_path_buf()],
+            token: token.map(str::to_string),
+            callers: two_callers(),
+            allow_from: vec![net::Net::parse("127.0.0.1").unwrap()],
+            links: LinkSettings {
+                allow_public: key.is_some(),
+                key,
+                ..LinkSettings::default()
+            },
+            ..Config::default()
+        };
+        assert!(router(config(None, Some(vec![1; 32]))).is_ok());
+        let mut open = config(None, Some(vec![1; 32]));
+        open.allow_from.clear();
+        let err = router(open).unwrap_err().to_string();
+        assert!(err.contains("allow_from"), "{err}");
+        let err = router(config(Some("t"), Some(vec![1; 32])))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("exclude each other"), "{err}");
+        let err = router(config(None, None)).unwrap_err().to_string();
+        assert!(err.contains("needs signed links"), "{err}");
+    }
+
+    #[test]
+    fn callers_authenticate_with_a_bearer_header_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(&[dir.path()], None);
+        state.callers = two_callers();
+        let headers = |value: Option<&str>| {
+            let mut h = HeaderMap::new();
+            if let Some(v) = value {
+                h.insert(header::AUTHORIZATION, HeaderValue::from_str(v).unwrap());
+            }
+            h
+        };
+        let none = std::collections::HashMap::new();
+        let who = |value: Option<&str>| state.authorize(&headers(value), &none);
+        let name = |who: Who| match who {
+            Who::Caller(c) => c.name.clone(),
+            Who::Local => "local".into(),
+        };
+        assert_eq!(name(who(Some("Bearer zgc_a1")).unwrap()), "freva-a");
+        assert_eq!(name(who(Some("Bearer zgc_a2")).unwrap()), "freva-a");
+        assert_eq!(name(who(Some("Bearer zgc_b")).unwrap()), "freva-b");
+        for wrong in [
+            None,
+            Some("Bearer zgc_c"),
+            Some("Basic zgc_a1"),
+            Some("zgc_a1"),
+        ] {
+            let response = who(wrong).unwrap_err();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(response.headers()[header::WWW_AUTHENTICATE], "Bearer");
+        }
+        // A token in the URL is refused, even a valid one with the header.
+        let query = std::collections::HashMap::from([("token".to_string(), "zgc_a1".to_string())]);
+        let response = state
+            .authorize(&headers(Some("Bearer zgc_a1")), &query)
+            .unwrap_err();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        // Local mode is unchanged.
+        let local = super::tests::state(&[dir.path()], Some("secret"));
+        let query = std::collections::HashMap::from([("token".to_string(), "secret".to_string())]);
+        assert_eq!(
+            local.authorize(&HeaderMap::new(), &query).unwrap(),
+            Who::Local
+        );
+        assert!(local.authorize(&HeaderMap::new(), &none).is_err());
+    }
+
+    #[test]
+    fn root_mode_needs_service_mode_and_a_public_user_where_used() {
+        let settings = RootSettings::default();
+        let err = root_mode(&settings, &Callers::default(), 1000)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("only in service mode"), "{err}");
+        let mut plain = callers::Caller::new("plain", vec![[3; 32]]);
+        plain.per_user = false;
+        let with_plain = Callers::new(vec![plain]).unwrap();
+        let err = root_mode(&settings, &with_plain, 1000)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("public_user"), "{err}");
+        let unknown = RootSettings {
+            public_user: Some("no-such-user-zg".into()),
+            ..RootSettings::default()
+        };
+        let err = root_mode(&unknown, &with_plain, 1000)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("unknown user"), "{err}");
+        assert!(root_mode(&settings, &two_callers(), 1000).is_ok());
+    }
+
+    #[test]
+    fn users_fit_the_caller() {
+        let per_user = Who::Caller(Arc::new(callers::Caller::new("freva", vec![[0; 32]])));
+        let mut plain = callers::Caller::new("waterpark", vec![[1; 32]]);
+        plain.per_user = false;
+        let plain = Who::Caller(Arc::new(plain));
+        let status = |r: Result<Option<String>, Box<Response>>| r.unwrap_err().status();
+        assert_eq!(
+            per_user.user(Some("k204230")).unwrap().as_deref(),
+            Some("k204230")
+        );
+        assert_eq!(status(per_user.user(None)), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            status(per_user.user(Some("../etc"))),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(plain.user(None).unwrap(), None);
+        assert_eq!(status(plain.user(Some("k204230"))), StatusCode::BAD_REQUEST);
+        assert_eq!(Who::Local.user(None).unwrap(), None);
+        assert_eq!(
+            status(Who::Local.user(Some("k204230"))),
+            StatusCode::BAD_REQUEST
+        );
+
+        let claims = Claims::new(Path::new("/x.nc"), 1, Expiry::Never);
+        assert_eq!(Who::Local.claims(claims.clone(), None, false), claims);
+        let v2 = per_user.claims(claims, Some("k204230"), false);
+        assert_eq!(
+            (v2.v, v2.k.as_deref(), v2.u.as_deref()),
+            (2, Some("freva"), Some("k204230"))
+        );
     }
 
     #[test]

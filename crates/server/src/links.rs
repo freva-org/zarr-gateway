@@ -7,6 +7,12 @@
 //! server, so any instance with the same key can check a link, and links
 //! survive restarts. The price: a single link cannot be revoked before it
 //! expires. Rotating the key revokes all of them at once.
+//!
+//! Two versions. v1 (local mode) names only the file. v2 (service mode)
+//! also names the caller that made the link and, where the caller works
+//! for users, the user it was made for, so a link can be traced. Each
+//! version is signed under a domain of its own, so a v1 signature can
+//! never pass for a v2 link or the other way round.
 
 use std::path::Path;
 
@@ -20,8 +26,18 @@ use sha2::Sha256;
 pub const MIN_KEY_BYTES: usize = 32;
 
 /// Prepended to every signed payload, so a signature cannot be reused for
-/// another purpose should the key ever sign something else.
-const DOMAIN: &[u8] = b"zarr-gateway/link/v1\0";
+/// another purpose (or another link version) should the key ever sign
+/// something else.
+const DOMAIN_V1: &[u8] = b"zarr-gateway/link/v1\0";
+const DOMAIN_V2: &[u8] = b"zarr-gateway/link/v2\0";
+
+fn domain(version: u8) -> Option<&'static [u8]> {
+    match version {
+        1 => Some(DOMAIN_V1),
+        2 => Some(DOMAIN_V2),
+        _ => None,
+    }
+}
 
 /// How long something stays valid: a number of days, or forever.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -90,6 +106,15 @@ pub struct Claims {
     /// Expires, seconds since the Unix epoch; absent for links that never expire.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub e: Option<u64>,
+    /// v2: the caller that made the link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k: Option<String>,
+    /// v2: the user the link was made for, if the caller names users.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub u: Option<String>,
+    /// v2: a shared link (checked against the caller's shared lifetimes).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub s: bool,
 }
 
 impl Claims {
@@ -99,6 +124,28 @@ impl Claims {
             p: path.to_string_lossy().into_owned(),
             c: now,
             e: expiry.seconds().map(|s| now.saturating_add(s)),
+            k: None,
+            u: None,
+            s: false,
+        }
+    }
+
+    /// The v2 link a caller makes, for `user` if it names one.
+    pub fn for_caller(mut self, caller: &str, user: Option<&str>, shared: bool) -> Self {
+        self.v = 2;
+        self.k = Some(caller.to_string());
+        self.u = user.map(str::to_string);
+        self.s = shared;
+        self
+    }
+
+    /// Whether the fields fit the version: v1 names no caller or user, v2
+    /// always names its caller.
+    fn consistent(&self) -> bool {
+        match self.v {
+            1 => self.k.is_none() && self.u.is_none() && !self.s,
+            2 => self.k.is_some(),
+            _ => false,
         }
     }
 
@@ -139,35 +186,55 @@ impl LinkKey {
         Ok(Self(key))
     }
 
-    fn mac(&self, payload: &str) -> Hmac<Sha256> {
+    fn mac(&self, domain: &[u8], payload: &str) -> Hmac<Sha256> {
         let mut mac =
             <Hmac<Sha256> as KeyInit>::new_from_slice(&self.0).expect("HMAC takes any key length");
-        mac.update(DOMAIN);
+        mac.update(domain);
         mac.update(payload.as_bytes());
         mac
     }
 
+    /// Sign under the domain of the claims' version.
+    ///
+    /// # Panics
+    /// On claims that don't fit their version, a programming error.
     pub fn sign(&self, claims: &Claims) -> String {
+        assert!(claims.consistent(), "inconsistent link claims");
+        let domain = domain(claims.v).expect("consistent claims have a known version");
+        self.sign_raw(domain, claims)
+    }
+
+    fn sign_raw(&self, domain: &[u8], claims: &Claims) -> String {
         let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).expect("claims serialise"));
-        let signature = URL_SAFE_NO_PAD.encode(self.mac(&payload).finalize().into_bytes());
+        let signature = URL_SAFE_NO_PAD.encode(self.mac(domain, &payload).finalize().into_bytes());
         format!("{payload}.{signature}")
     }
 
     /// Check the signature (in constant time) and decode the claims. Expiry
     /// and the file itself are checked by the caller.
+    ///
+    /// The version is read from the payload before the signature is
+    /// checked, only to pick the domain the signature must be valid under;
+    /// a payload claiming another version than it was signed for fails.
     pub fn verify(&self, link: &str) -> Result<Claims, LinkError> {
+        #[derive(Deserialize)]
+        struct Version {
+            v: u8,
+        }
         let (payload, signature) = link.split_once('.').ok_or(LinkError::Malformed)?;
         let signature = URL_SAFE_NO_PAD
             .decode(signature)
             .map_err(|_| LinkError::Malformed)?;
-        self.mac(payload)
-            .verify_slice(&signature)
-            .map_err(|_| LinkError::BadSignature)?;
         let json = URL_SAFE_NO_PAD
             .decode(payload)
             .map_err(|_| LinkError::Malformed)?;
+        let version: Version = serde_json::from_slice(&json).map_err(|_| LinkError::Malformed)?;
+        let domain = domain(version.v).ok_or(LinkError::Malformed)?;
+        self.mac(domain, payload)
+            .verify_slice(&signature)
+            .map_err(|_| LinkError::BadSignature)?;
         let claims: Claims = serde_json::from_slice(&json).map_err(|_| LinkError::Malformed)?;
-        if claims.v != 1 {
+        if !claims.consistent() {
             return Err(LinkError::Malformed);
         }
         Ok(claims)
@@ -188,6 +255,66 @@ mod tests {
 
     fn key() -> LinkKey {
         LinkKey::new(b"0123456789abcdef0123456789abcdef".to_vec()).unwrap()
+    }
+
+    #[test]
+    fn v2_links_carry_caller_and_user() {
+        let claims = Claims::new(Path::new("/work/x.nc"), 1000, Expiry::Days(1.0)).for_caller(
+            "freva-ces",
+            Some("k204230"),
+            false,
+        );
+        assert_eq!((claims.v, claims.k.as_deref()), (2, Some("freva-ces")));
+        let link = key().sign(&claims);
+        assert_eq!(key().verify(&link).unwrap(), claims);
+        let anonymous = Claims::new(Path::new("/work/x.nc"), 1000, Expiry::Never).for_caller(
+            "waterpark",
+            None,
+            true,
+        );
+        assert_eq!(key().verify(&key().sign(&anonymous)).unwrap(), anonymous);
+    }
+
+    #[test]
+    fn signatures_do_not_cross_versions() {
+        let v2 = Claims::new(Path::new("/work/x.nc"), 1000, Expiry::Days(1.0)).for_caller(
+            "freva-ces",
+            Some("k204230"),
+            false,
+        );
+        // v2 claims signed under the v1 domain: refused as v2.
+        let forged = key().sign_raw(DOMAIN_V1, &v2);
+        assert_eq!(key().verify(&forged), Err(LinkError::BadSignature));
+        // v1 claims signed under the v2 domain: refused as v1.
+        let v1 = Claims::new(Path::new("/work/x.nc"), 1000, Expiry::Days(1.0));
+        let forged = key().sign_raw(DOMAIN_V2, &v1);
+        assert_eq!(key().verify(&forged), Err(LinkError::BadSignature));
+        // A v1 link naming a user, or a v2 one without its caller, is not a
+        // link this gateway makes, even correctly signed.
+        let mut odd = v1.clone();
+        odd.u = Some("k204230".into());
+        assert_eq!(
+            key().verify(&key().sign_raw(DOMAIN_V1, &odd)),
+            Err(LinkError::Malformed)
+        );
+        let mut odd = v1.clone();
+        odd.s = true;
+        assert_eq!(
+            key().verify(&key().sign_raw(DOMAIN_V1, &odd)),
+            Err(LinkError::Malformed)
+        );
+        let mut odd = v2.clone();
+        odd.k = None;
+        assert_eq!(
+            key().verify(&key().sign_raw(DOMAIN_V2, &odd)),
+            Err(LinkError::Malformed)
+        );
+        let mut unknown = v2;
+        unknown.v = 3;
+        assert_eq!(
+            key().verify(&key().sign_raw(DOMAIN_V2, &unknown)),
+            Err(LinkError::Malformed)
+        );
     }
 
     #[test]

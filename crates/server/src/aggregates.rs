@@ -26,6 +26,7 @@ use zarr_gateway_formats::aggregate::{Aggregate, Options, Problems, build};
 use zarr_gateway_formats::compute;
 use zarr_gateway_formats::file::FileIdentity;
 
+use crate::access::Identity;
 use crate::cache::Loaded;
 
 /// Settings for aggregates.
@@ -357,12 +358,14 @@ impl Aggregates {
     /// Ask for the aggregate of `files` (sorted, canonical, checked): the
     /// stored one if its inputs are unchanged, the one being built, or a
     /// new build. Returns its id and whether a build was started.
-    /// Blocking; builds are spawned on `runtime`.
+    /// Blocking; builds are spawned on `runtime`. As root, a build reads
+    /// the files as `reader` and stores the result as the gateway.
     pub fn request(
         self: &Arc<Self>,
         files: Vec<PathBuf>,
         concat_dim: String,
         runtime: &tokio::runtime::Handle,
+        reader: Option<Arc<Identity>>,
     ) -> Result<(String, bool)> {
         let id = aggregate_id(&files, &concat_dim);
         if let Ok(Some(opened)) = self.open(&id)
@@ -421,7 +424,14 @@ impl Aggregates {
                         );
                     }
                 };
-                let result = match build(&files, &options, &worker.allow, reads, &progress) {
+                let built = || build(&files, &options, &worker.allow, reads, &progress);
+                let built = match &reader {
+                    None => built(),
+                    Some(id) => crate::fsid::as_user(id, built).unwrap_or_else(|e| {
+                        Err(Problems::one(format!("cannot read as {}: {e}", id.name)))
+                    }),
+                };
+                let result = match built {
                     Ok(aggregate) => aggregate
                         .write(&worker.path(&build_id))
                         .map_err(|e| Problems::one(format!("cannot store the aggregate: {e}"))),
@@ -474,7 +484,9 @@ impl Aggregates {
     /// on `loaded`, reading `steps` time steps in all. `files` are the
     /// input files to record, `source` names the aggregate or file, `what`
     /// says what is computed. Returns whether a computation started.
-    /// Blocking; computations are spawned on `runtime`.
+    /// Blocking; computations are spawned on `runtime`. As root, the
+    /// inputs are read as `reader` and the result is written as the
+    /// gateway.
     #[allow(clippy::too_many_arguments)]
     pub fn compute(
         self: &Arc<Self>,
@@ -486,6 +498,7 @@ impl Aggregates {
         steps: usize,
         what: String,
         runtime: &tokio::runtime::Handle,
+        reader: Option<Arc<Identity>>,
     ) -> bool {
         if let Ok(Some(opened)) = self.open(id)
             && !self.jobs.lock().contains_key(id)
@@ -544,8 +557,41 @@ impl Aggregates {
                 let mut progress = |n: usize| {
                     read.fetch_add(n, Ordering::Relaxed);
                 };
-                let result = compute::compute(&plan, files, source, &data, reads, &mut progress)
+                // The values go to a file the gateway creates and moves into
+                // place; only the reading happens as `reader` (root mode).
+                let tmp = data.with_extension("data.tmp");
+                let result = std::fs::File::create(&tmp)
+                    .map_err(zarr_gateway_core::Error::from)
+                    .and_then(|out| {
+                        let run = || {
+                            compute::compute_into(
+                                &plan,
+                                files,
+                                source,
+                                &data,
+                                out,
+                                reads,
+                                &mut progress,
+                            )
+                        };
+                        match &reader {
+                            None => run(),
+                            Some(id) => crate::fsid::as_user(id, run).unwrap_or_else(|e| {
+                                Err(zarr_gateway_core::Error::other(format!(
+                                    "cannot read as {}: {e}",
+                                    id.name
+                                )))
+                            }),
+                        }
+                    })
+                    .and_then(|doc| {
+                        std::fs::rename(&tmp, &data)?;
+                        Ok(doc)
+                    })
                     .and_then(|doc| doc.write(&worker.path(&run_id)))
+                    .inspect_err(|_| {
+                        let _ = std::fs::remove_file(&tmp);
+                    })
                     .map_err(|e| Problems::one(format!("computing failed: {e}")));
                 let secs = started.elapsed().as_secs_f64();
                 match &result {

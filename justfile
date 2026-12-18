@@ -33,6 +33,16 @@ dist:
     cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.28
     @echo "-> target/x86_64-unknown-linux-gnu/release/zarr-gateway"
 
+# Python wheel with the binary in dist/, as the release builds it (needs maturin)
+[group('build')]
+wheel:
+    maturin build --release --out dist
+
+# Container image zarr-gateway:dev, built from source
+[group('build')]
+image:
+    docker build -t zarr-gateway:dev .
+
 # Type-check all crates and tests without producing binaries
 [group('build')]
 check:
@@ -131,7 +141,22 @@ conformance *args: release
 
 # Everything CI runs
 [group('test')]
-ci: fmt-check lint test conformance
+ci: fmt-check lint test conformance docs
+
+# Build the docs site into site/ (Zensical; units and proxy configs come from contrib/)
+[group('docs')]
+docs: docs-venv
+    .venv-docs/bin/zensical build --clean
+
+# Serve the docs site with live reload on http://127.0.0.1:8000
+[group('docs')]
+docs-serve: docs-venv
+    .venv-docs/bin/zensical serve
+
+# Create .venv-docs with Zensical
+[group('docs')]
+docs-venv:
+    test -x .venv-docs/bin/zensical || (python3 -m venv .venv-docs && .venv-docs/bin/pip install -q -r docs/requirements.txt)
 
 # Create the benchmark files in target/bench
 [group('bench')]

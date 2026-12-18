@@ -1,0 +1,84 @@
+name: Nightly
+
+# Builds main every night if it changed since the last nightly, and
+# replaces the rolling `nightly` GitHub pre-release and the `nightly`
+# container image. Nothing goes to PyPI. The version is Cargo.toml's
+# with build metadata, e.g. 0.1.0+nightly.20261219.abc1234 (PEP 440 local
+# version for the wheels).
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+jobs:
+  changed:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: check
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          head=$(git rev-parse HEAD)
+          last=$(git ls-remote --tags origin refs/tags/nightly | cut -f1)
+          if [ "$EVENT" = schedule ] && [ "$head" = "$last" ]; then
+            echo "main has not changed since the last nightly"
+            echo build=false >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          base=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "zarr-gateway") | .version')
+          echo build=true >> "$GITHUB_OUTPUT"
+          echo "version=$base+nightly.$(date -u +%Y%m%d).$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: changed
+    if: needs.changed.outputs.build == 'true'
+    uses: ./.github/workflows/build.yml
+    with:
+      version: ${{ needs.changed.outputs.version }}
+
+  github:
+    needs: [changed, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+      - name: Checksums
+        run: cd dist && sha256sum -- * > SHA256SUMS
+      - name: Replace the nightly pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.changed.outputs.version }}
+        run: |
+          gh release delete nightly --cleanup-tag --yes || true
+          gh release create nightly dist/* --prerelease --latest=false \
+            --target "$GITHUB_SHA" --title "Nightly $VERSION" \
+            --notes "Built from $GITHUB_SHA on $(date -u +%F). Not for production; use a release."
+
+  image:
+    needs: github
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker.yml
+    with:
+      tags: type=raw,value=nightly
+      flavor: latest=false
