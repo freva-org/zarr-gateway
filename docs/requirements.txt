@@ -1,0 +1,2 @@
+# The docs site (zensical.toml); `just docs` uses these.
+zensical==0.1.7

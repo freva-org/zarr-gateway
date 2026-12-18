@@ -1,0 +1,78 @@
+# zarr-gateway in local mode for one real user, as a system unit: started
+# by root (for example by an admin or a deployment playbook on a data
+# node), running as the user the instance is named after, with that user's
+# permissions and nothing more. zarr-gateway-local@k204230 runs as
+# k204230 with /etc/zarr-gateway/local/k204230.toml. For systemd 247 and
+# later; for 239 to 246 (RHEL 8, Levante) use
+# systemd-239/zarr-gateway-local@.service.
+#
+# The config holds that user's token, so it is root-owned and readable by
+# the user's group only; the link key comes through LoadCredential=:
+#   install -o root -g <the user's group> -m 640 k204230.toml \
+#       /etc/zarr-gateway/local/k204230.toml
+#   (umask 077; openssl rand -hex 32 > /etc/zarr-gateway/local/k204230.key)
+# with, in the config,
+#   [links]
+#   key_file = "${CREDENTIALS_DIRECTORY}/link.key"
+#
+#   systemctl enable --now zarr-gateway-local@k204230
+#
+# For a gateway a user starts themselves, without root, use the user unit
+# in demo/systemd/zarr-gateway@.service. For service mode, use
+# zarr-gateway.service.
+# See https://antarcticrainforest.github.io/zarr-gateway/deployment/systemd/
+
+[Unit]
+Description=zarr-gateway (local mode) for %i
+Documentation=https://antarcticrainforest.github.io/zarr-gateway/deployment/systemd/
+After=network-online.target remote-fs.target nss-user-lookup.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=%i
+ExecStart=/usr/local/bin/zarr-gateway serve --config /etc/zarr-gateway/local/%i.toml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+# Only if the config turns links on; remove otherwise.
+LoadCredential=link.key:/etc/zarr-gateway/local/%i.key
+UMask=0077
+LimitNOFILE=65536
+
+# Aggregates, if the config turns them on, go to /var/lib/zarr-gateway-%i
+# (owned by the user, mode 700); everything else is read-only.
+StateDirectory=zarr-gateway-%i
+StateDirectoryMode=0700
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+# Read-only rather than hidden: the user may serve data under their home.
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

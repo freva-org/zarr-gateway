@@ -131,7 +131,22 @@ conformance *args: release
 
 # Everything CI runs
 [group('test')]
-ci: fmt-check lint test conformance
+ci: fmt-check lint test conformance docs
+
+# Build the docs site into site/ (Zensical; units and proxy configs come from contrib/)
+[group('docs')]
+docs: docs-venv
+    .venv-docs/bin/zensical build --clean
+
+# Serve the docs site with live reload on http://127.0.0.1:8000
+[group('docs')]
+docs-serve: docs-venv
+    .venv-docs/bin/zensical serve
+
+# Create .venv-docs with Zensical
+[group('docs')]
+docs-venv:
+    test -x .venv-docs/bin/zensical || (python3 -m venv .venv-docs && .venv-docs/bin/pip install -q -r docs/requirements.txt)
 
 # Create the benchmark files in target/bench
 [group('bench')]

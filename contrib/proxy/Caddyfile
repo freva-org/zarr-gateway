@@ -1,0 +1,58 @@
+# Caddy in front of a zarr-gateway in service mode. Works with Caddy 2.6 and
+# later; adjust names, addresses and certificates.
+# See https://antarcticrainforest.github.io/zarr-gateway/deployment/proxies/
+#
+# Users' clients only ever reach Caddy, and through it only signed links
+# (/s/...) and /healthz. /api stays internal: freva-rest calls the gateway
+# directly, and its address, with Caddy's, goes into the gateway's
+# allow_from.
+
+# The upstream, verified against the gateway's certificate (its [tls]). For
+# a gateway on this host on loopback without TLS, use
+# `reverse_proxy 127.0.0.1:8321` instead.
+(zarr_gateway) {
+	reverse_proxy https://zarr-gateway.internal:8321 {
+		transport http {
+			# From Caddy 2.8 on, `tls_trust_pool file <path>` is the newer form.
+			tls_trusted_ca_certs /etc/ssl/zarr-gateway/ca.pem
+			tls_server_name zarr-gateway.internal
+		}
+	}
+}
+
+data.example.org {
+	# Leave out for Caddy's automatic certificates.
+	tls /etc/ssl/data.example.org/fullchain.pem /etc/ssl/data.example.org/privkey.pem
+
+	# Signed links are bearer credentials: keep them out of the access log.
+	log {
+		output file /var/log/caddy/zarr-gateway.access.log
+		format filter {
+			wrap json
+			fields {
+				request>uri regexp "^/s/[^/]+" "/s/-"
+				request>headers>Referer delete
+			}
+		}
+	}
+
+	@links {
+		path /s/*
+		method GET HEAD OPTIONS
+	}
+	handle @links {
+		import zarr_gateway
+	}
+	handle /healthz {
+		import zarr_gateway
+	}
+	# The old data-portal of Freva is gone; say so instead of a bare 404.
+	handle /data-portal/* {
+		respond "Gone: Zarr URLs now come from freva-rest (signed links).
+" 410
+	}
+	# Everything else, /api above all, is not for users.
+	handle {
+		respond 404
+	}
+}

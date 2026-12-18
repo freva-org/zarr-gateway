@@ -1,0 +1,59 @@
+# Docs of zarr-gateway: `just docs` builds them into site/, `just docs-serve`
+# serves them with live reload. CI publishes them to GitHub Pages.
+# https://zensical.org/docs/setup/basics/
+
+[project]
+site_name = "zarr-gateway"
+site_description = "netCDF, HDF5 and GRIB files as Zarr, on demand"
+site_url = "https://antarcticrainforest.github.io/zarr-gateway/"
+repo_url = "https://github.com/antarcticrainforest/zarr-gateway"
+repo_name = "antarcticrainforest/zarr-gateway"
+edit_uri = "edit/main/docs/"
+docs_dir = "docs"
+site_dir = "site"
+nav = [
+  { "Home" = "index.md" },
+  { "Service mode" = "service-mode.md" },
+  { "Deployment" = [
+    { "systemd" = "deployment/systemd.md" },
+    { "Reverse proxies" = "deployment/proxies.md" },
+  ] },
+]
+
+[project.theme]
+features = [
+  "content.code.copy",
+  "content.tabs.link",
+  "navigation.footer",
+  "navigation.sections",
+  "navigation.top",
+  "search.highlight",
+]
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: light)"
+scheme = "default"
+toggle.icon = "lucide/moon"
+toggle.name = "Switch to dark mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: dark)"
+scheme = "slate"
+toggle.icon = "lucide/sun"
+toggle.name = "Switch to light mode"
+
+[project.markdown_extensions]
+admonition = {}
+attr_list = {}
+md_in_html = {}
+tables = {}
+toc.permalink = true
+pymdownx.highlight.anchor_linenums = true
+pymdownx.inlinehilite = {}
+pymdownx.superfences = {}
+pymdownx.details = {}
+pymdownx.tabbed.alternate_style = true
+# The units and proxy configs are included from contrib/, so the docs show
+# exactly the files that the tests run. A missing file fails the build.
+pymdownx.snippets.base_path = ["."]
+pymdownx.snippets.check_paths = true

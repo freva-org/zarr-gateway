@@ -32,6 +32,25 @@ bind = "127.0.0.1:8321"
 # Leaving `token` out entirely would create a new random token at every
 # start, which breaks every URL handed out before.
 token = "${ZG_TOKEN}"
+#
+# Service mode instead (a gateway that answers services such as freva-rest,
+# never users): leave `token` out and name the callers at the end of this
+# file. The two exclude each other.
+
+# Peers allowed to connect: addresses and networks. Required in service
+# mode, where the gateway only answers its dedicated proxies and services,
+# never users' clients; optional otherwise (left out: anyone). Checked on
+# the TCP peer before anything else, so put the proxy's address here (and
+# the monitoring host's, for /healthz); X-Forwarded-For is ignored.
+# allow_from = ["10.50.1.12", "10.50.2.0/24"]
+
+# HTTPS, optional and strongly recommended in service mode for any hop that
+# leaves the host. PEM files; relative paths are relative to this file; the
+# key must be private like every secret (600, or root-owned 640). SIGHUP
+# reloads both after a renewal; if they don't load, the current ones stay.
+# [tls]
+# cert = "/etc/zarr-gateway/tls/cert.pem"
+# key = "${CREDENTIALS_DIRECTORY}/tls.key"
 
 # Directories whose files may be served. Only files the service user can
 # read are served, whatever is listed here. Symlinks leading outside these
@@ -165,3 +184,91 @@ compute_max_gb = 500
 # start the gateway raises its limit to the hard limit (`ulimit -Hn`, at most
 # 65536), keeping an eighth of it for each cache of open files. Raise the
 # hard limit if it is low (systemd: LimitNOFILE=65536 in the unit).
+
+# ---------------------------------------------------------------------------
+# Service mode: named callers
+#
+# Any [callers.<name>] section turns on service mode:
+#   - the API takes only caller tokens, as `Authorization: Bearer zgc_...`;
+#     a `?token=` in a URL is refused;
+#   - data is read only through signed links (/s/...), which callers make
+#     with POST /api/links; /z/, /a/, the portal and /api/patterns are off;
+#   - links are always on, so [links] needs a key (`allow_public` may be
+#     left out; false is refused);
+#   - `token`, --token and --no-token are refused.
+#
+# The config holds only the SHA-256 of each token. Make a token and its
+# hash with
+#   zarr-gateway caller-token freva-ces
+# give the token to the caller (e.g. freva-rest's secrets) and put the hash
+# here. Several hashes per caller allow rotation: add the new one, switch
+# the caller over, remove the old one. Removing a hash revokes that token
+# only; a restart applies the change.
+#
+# A config with callers must be private, even though it holds no secret:
+# owned by the service user with mode 600, or owned by root with mode 640
+# and the service user's group (a system unit). The gateway refuses to
+# start otherwise, so this example cannot live world-readable in a
+# deployment repository once callers are added.
+#
+# A caller works for users unless `per_user = false`: then every request
+# that reads data must name the user it is for (`"user": "k204230"`), the
+# links it makes carry caller and user, and the gateway checks that user's
+# file permissions. `per_user = false` is for callers that only serve
+# public data; they may name no user and reach everything in `dirs`.
+#
+# The check asks what the kernel would, for that user: uid and groups from
+# NSS (the same LDAP the file systems use, cached for a minute), search
+# permission on every directory above the file and read permission on the
+# file, by mode bits or POSIX ACL. It runs when a link, aggregate or
+# computed dataset is made, and again whenever an existing aggregate is
+# linked or computed (ids are shared by everyone who asks for the same
+# files). A missing file is refused like an unreadable one. Requests that
+# name a user cannot use `patterns` (matching lists directories as the
+# gateway's account); send the files instead.
+#
+# Users with a lower uid than this are refused: root and system accounts.
+# min_uid = 1000
+#
+# Started as root (service mode only), the gateway reads every file as the
+# user a request is for and lets the kernel decide, instead of checking
+# permissions itself. Callers that name no user read as public_user (never
+# as root; required if such a caller exists). A link's access is confirmed
+# again by the kernel when it is used, at most every `recheck` seconds.
+# [root]
+# public_user = "zarr-public"
+# recheck = 60
+#
+# Audit: every link, aggregate, computed request and offer, and every
+# refusal (also of unknown callers), writes one JSON line: time, event,
+# outcome, status, caller, user, the caller's address, path or aggregate,
+# the files (more than 100: their count and a SHA-256 of the list), the
+# result's id and expiry, the reason of a refusal. Never tokens or links.
+# Under systemd the lines go to the journal with the field ZG_AUDIT=1:
+#   journalctl -u zarr-gateway ZG_AUDIT=1 -o cat
+# otherwise to stderr. Retention is the journal's: forward to a central
+# syslog to keep them longer. There is nothing to configure.
+#
+# Link lifetimes, in days, per caller and class:
+#   - user links (the default): `[callers.X.links]`, else `[links]`
+#     default_expiry and max_expiry;
+#   - shared links (`"shared": true`, meant to be passed on):
+#     `[callers.X.shared_links]`; a caller without it makes none.
+# Both must be finite. A link that never expires (`"expires": -1`) is only
+# made for data under a `public` prefix, and works only while it is.
+# Links are checked against their caller's config whenever they are used:
+# lowering a maximum cuts off longer links made before, and removing a
+# caller ends all links it made (rotating its hashes does not). A single
+# link cannot be revoked otherwise; replacing the [links] key revokes all.
+#
+# [callers.freva-ces]
+# hashes = ["<64 hex characters from zarr-gateway caller-token>"]
+# [callers.freva-ces.links]
+# default = 1
+# max = 7
+# [callers.freva-ces.shared_links]
+# default = 7
+# max = 30
+#
+# [callers.freva-nukleus]
+# hashes = ["<current>", "<next, during a rotation>"]

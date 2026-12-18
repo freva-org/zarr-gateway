@@ -1,0 +1,65 @@
+# zarr-gateway in local mode for one real user, for systemd 239 to 246
+# (RHEL 8, Levante): a system unit started by root, running as the user the
+# instance is named after. Like ../zarr-gateway-local@.service, without what
+# systemd 239 lacks (LoadCredential= and some sandboxing options); the
+# link key is read from /etc instead.
+# See https://antarcticrainforest.github.io/zarr-gateway/deployment/systemd/
+#
+# The config and the link key are root-owned and readable by the user's
+# group only:
+#   install -o root -g <the user's group> -m 640 k204230.toml \
+#       /etc/zarr-gateway/local/k204230.toml
+#   (umask 027; openssl rand -hex 32 > /etc/zarr-gateway/local/k204230.key)
+#   chgrp <the user's group> /etc/zarr-gateway/local/k204230.key
+# with, in the config,
+#   [links]
+#   key_file = "/etc/zarr-gateway/local/k204230.key"
+#
+#   systemctl enable --now zarr-gateway-local@k204230
+
+[Unit]
+Description=zarr-gateway (local mode) for %i
+Documentation=https://antarcticrainforest.github.io/zarr-gateway/deployment/systemd/
+After=network-online.target remote-fs.target nss-user-lookup.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=%i
+ExecStart=/usr/local/bin/zarr-gateway serve --config /etc/zarr-gateway/local/%i.toml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+UMask=0077
+LimitNOFILE=65536
+
+# Aggregates, if the config turns them on, go to /var/lib/zarr-gateway-%i
+# (owned by the user, mode 700); everything else is read-only.
+StateDirectory=zarr-gateway-%i
+StateDirectoryMode=0700
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+# Read-only rather than hidden: the user may serve data under their home.
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

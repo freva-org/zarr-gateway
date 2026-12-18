@@ -1289,6 +1289,30 @@ pub fn compute(
 ) -> Result<Aggregate> {
     let tmp = data.with_extension("data.tmp");
     let file = std::fs::File::create(&tmp)?;
+    match compute_into(plan, files, source, data, file, reads, progress) {
+        Ok(doc) => {
+            std::fs::rename(&tmp, data)?;
+            Ok(doc)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+/// [`compute`], writing the values to `file`, which the caller opened and
+/// moves to `data` once this succeeds. For callers that read the inputs
+/// with another identity than the one that may write next to `data`.
+pub fn compute_into(
+    plan: &Plan,
+    files: Vec<InputFile>,
+    source: String,
+    data: &Path,
+    file: std::fs::File,
+    reads: usize,
+    progress: &mut dyn FnMut(usize),
+) -> Result<Aggregate> {
     let mut out = DataFile {
         file: std::io::BufWriter::with_capacity(1 << 20, file),
         offset: 0,
@@ -1419,19 +1443,11 @@ pub fn compute(
             }),
         })
     })();
-    let doc = match result {
-        Ok(doc) => doc,
-        Err(e) => {
-            drop(out);
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-    };
+    let doc = result?;
     out.file
         .into_inner()
-        .map_err(|e| Error::other(format!("writing {}: {e}", tmp.display())))?
+        .map_err(|e| Error::other(format!("writing the values for {}: {e}", data.display())))?
         .sync_all()?;
-    std::fs::rename(&tmp, data)?;
     Ok(doc)
 }
 

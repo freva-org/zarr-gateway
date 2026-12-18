@@ -7,3 +7,5 @@ result
 /demo/run/
 /demo/data/
 /demo/.env
+/site/
+/.venv-docs/

@@ -44,13 +44,56 @@ jobs:
           python-version: "3.12"
       - name: Install test dependencies
         run: pip install -r tests/conformance/requirements.txt
+      - name: Install reverse proxies (tests/conformance/test_contrib.py)
+        run: |
+          # Install without starting them: they would fight over port 80.
+          printf '#!/bin/sh\nexit 101\n' | sudo tee /usr/sbin/policy-rc.d >/dev/null
+          sudo chmod +x /usr/sbin/policy-rc.d
+          sudo apt-get update -q
+          sudo apt-get install -y -q nginx apache2 haproxy lighttpd caddy
+          sudo rm /usr/sbin/policy-rc.d
       - name: Conformance suite
         run: |
           chmod +x bin/zarr-gateway
-          ZG_BIN=$PWD/bin/zarr-gateway pytest tests/conformance -q
+          ZG_BIN=$PWD/bin/zarr-gateway PATH=/usr/sbin:$PATH pytest tests/conformance -q -rs
+      - name: Root mode (as root, reading as the runner's user and nobody)
+        run: |
+          sudo env "PATH=$PATH" ZG_BIN=$PWD/bin/zarr-gateway ZG_TEST_USER=$USER \
+            python -m pytest tests/conformance/test_root.py -q -rs -p no:cacheprovider
       - name: Latency benchmark
         run: |
           python bench/make_bench_data.py /tmp/bench
           bin/zarr-gateway serve /tmp/bench --bind 127.0.0.1:8321 --token bench &
           sleep 2
           python bench/replay.py "http://127.0.0.1:8321/z/bench/browser$(realpath /tmp/bench)/small.nc.zarr"
+
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build the docs site
+        run: |
+          pip install -r docs/requirements.txt
+          zensical build --clean
+      - uses: actions/upload-pages-artifact@v3
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          path: site
+
+  pages:
+    # Needs Settings > Pages > Source: GitHub Actions.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [docs, conformance]
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4

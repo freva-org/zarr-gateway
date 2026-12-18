@@ -1,0 +1,29 @@
+# Traefik v3, static configuration, in front of a zarr-gateway in service
+# mode; the routes are in dynamic.yml next to this file.
+# See https://antarcticrainforest.github.io/zarr-gateway/deployment/proxies/
+#
+# Users' clients only ever reach Traefik, and through it only signed links
+# (/s/...) and /healthz. /api stays internal: freva-rest calls the gateway
+# directly, and its address, with Traefik's, goes into the gateway's
+# allow_from.
+
+entryPoints:
+  websecure:
+    address: ":443"
+
+providers:
+  file:
+    filename: /etc/traefik/dynamic.yml
+
+# Signed links are bearer credentials. Traefik cannot rewrite a logged
+# path, so the access log drops the path and the request line entirely.
+accessLog:
+  filePath: /var/log/traefik/zarr-gateway.access.log
+  format: json
+  fields:
+    defaultMode: keep
+    names:
+      RequestPath: drop
+      RequestLine: drop
+    headers:
+      defaultMode: drop
