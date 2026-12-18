@@ -4,7 +4,7 @@
 # lacks: LoadCredential= (247), ProtectKernelLogs= (244), ProtectClock=
 # (245), ProtectHostname= and RestrictSUIDSGID= (242), ProtectProc= and
 # ProcSubset= (247). The keys are read from /etc instead.
-# See https://antarcticrainforest.github.io/zarr-gateway/deployment/systemd/
+# See https://zarr-gateway.readthedocs.io/en/latest/deployment/systemd/
 #
 # Before enabling:
 #   - useradd --system --no-create-home --shell /sbin/nologin zarr-gateway
@@ -34,7 +34,7 @@
 
 [Unit]
 Description=zarr-gateway (service mode)
-Documentation=https://antarcticrainforest.github.io/zarr-gateway/deployment/systemd/
+Documentation=https://zarr-gateway.readthedocs.io/en/latest/deployment/systemd/
 # Users are looked up through NSS (sssd, nslcd); data may be on network
 # file systems.
 After=network-online.target remote-fs.target nss-user-lookup.target

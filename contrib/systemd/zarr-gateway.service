@@ -2,7 +2,7 @@
 # a dedicated service user that never logs in. For systemd 247 and later,
 # which passes the keys with LoadCredential=. For systemd 239 to 246 (RHEL 8,
 # Levante) use systemd-239/zarr-gateway.service instead.
-# See https://antarcticrainforest.github.io/zarr-gateway/deployment/systemd/
+# See https://zarr-gateway.readthedocs.io/en/latest/deployment/systemd/
 #
 # Before enabling:
 #   - useradd --system --no-create-home --shell /sbin/nologin zarr-gateway
@@ -33,7 +33,7 @@
 
 [Unit]
 Description=zarr-gateway (service mode)
-Documentation=https://antarcticrainforest.github.io/zarr-gateway/deployment/systemd/
+Documentation=https://zarr-gateway.readthedocs.io/en/latest/deployment/systemd/
 # Users are looked up through NSS (sssd, nslcd); data may be on network
 # file systems.
 After=network-online.target remote-fs.target nss-user-lookup.target

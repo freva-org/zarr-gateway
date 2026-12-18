@@ -20,11 +20,11 @@
 # For a gateway a user starts themselves, without root, use the user unit
 # in demo/systemd/zarr-gateway@.service. For service mode, use
 # zarr-gateway.service.
-# See https://antarcticrainforest.github.io/zarr-gateway/deployment/systemd/
+# See https://zarr-gateway.readthedocs.io/en/latest/deployment/systemd/
 
 [Unit]
 Description=zarr-gateway (local mode) for %i
-Documentation=https://antarcticrainforest.github.io/zarr-gateway/deployment/systemd/
+Documentation=https://zarr-gateway.readthedocs.io/en/latest/deployment/systemd/
 After=network-online.target remote-fs.target nss-user-lookup.target
 Wants=network-online.target
 

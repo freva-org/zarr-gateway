@@ -8,10 +8,13 @@ edition = "2024"
 license = "MIT"
 rust-version = "1.88"
 authors = ["zarr-gateway contributors"]
+repository = "https://github.com/freva-org/zarr-gateway"
+homepage = "https://zarr-gateway.readthedocs.io"
 
 [workspace.dependencies]
 zarr-gateway-core = { path = "crates/core", version = "0.1.0" }
-zarr-gateway-formats = { path = "crates/formats", version = "0.1.0" }
+# Without default features: the binary (crates/cli) decides how HDF5 is linked.
+zarr-gateway-formats = { path = "crates/formats", version = "0.1.0", default-features = false }
 zarr-gateway-server = { path = "crates/server", version = "0.1.0" }
 
 anyhow = "1"
@@ -26,7 +29,7 @@ grib = { version = "0.21", default-features = false, features = [
     "png-unpack-with-png-crate",
     "ccsds-unpack-with-rust-aec",
 ] }
-hdf5 = { package = "hdf5-metno", version = "0.15", features = ["static", "zlib"] }
+hdf5 = { package = "hdf5-metno", version = "0.15" }
 hdf5-sys = { package = "hdf5-metno-sys", version = "0.12" }
 indexmap = "2"
 libc = "0.2"

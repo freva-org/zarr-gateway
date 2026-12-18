@@ -1,6 +1,6 @@
 # Traefik v3, static configuration, in front of a zarr-gateway in service
 # mode; the routes are in dynamic.yml next to this file.
-# See https://antarcticrainforest.github.io/zarr-gateway/deployment/proxies/
+# See https://zarr-gateway.readthedocs.io/en/latest/deployment/proxies/
 #
 # Users' clients only ever reach Traefik, and through it only signed links
 # (/s/...) and /healthz. /api stays internal: freva-rest calls the gateway

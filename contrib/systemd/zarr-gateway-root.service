@@ -2,7 +2,7 @@
 # the user a request is for, so that the kernel checks the permissions
 # (ACLs included) when each file is opened. For systemd 247 and later; for
 # 239 to 246 (RHEL 8, Levante) use systemd-239/zarr-gateway-root.service.
-# See https://antarcticrainforest.github.io/zarr-gateway/deployment/systemd/
+# See https://zarr-gateway.readthedocs.io/en/latest/deployment/systemd/
 #
 # Before enabling:
 #   - /usr/local/bin/zarr-gateway: the binary;
@@ -29,7 +29,7 @@
 
 [Unit]
 Description=zarr-gateway (service mode, as root, reading as users)
-Documentation=https://antarcticrainforest.github.io/zarr-gateway/deployment/systemd/
+Documentation=https://zarr-gateway.readthedocs.io/en/latest/deployment/systemd/
 # Users are looked up through NSS (sssd, nslcd); data may be on network
 # file systems.
 After=network-online.target remote-fs.target nss-user-lookup.target

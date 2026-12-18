@@ -38,7 +38,7 @@ The portal does the same for a path you type in and shows the variables.
 ## Status
 
 Docs, with the systemd units and reverse proxy configs for every setup:
-<https://antarcticrainforest.github.io/zarr-gateway/>
+<https://zarr-gateway.readthedocs.io/en/latest/>
 
 Two modes. **Local mode**: one user, one token, any number of served
 directories. **Service mode**: the gateway answers named services (Freva
@@ -471,10 +471,10 @@ hashes = ["<sha256 of its token>"]
   reloads on SIGHUP. Users' clients reach the gateway through nginx, for
   links only.
 
-[Service mode](https://antarcticrainforest.github.io/zarr-gateway/service-mode/)
+[Service mode](https://zarr-gateway.readthedocs.io/en/latest/service-mode/)
 in the docs has the trust model and every setting;
-[systemd](https://antarcticrainforest.github.io/zarr-gateway/deployment/systemd/)
-and [reverse proxies](https://antarcticrainforest.github.io/zarr-gateway/deployment/proxies/)
+[systemd](https://zarr-gateway.readthedocs.io/en/latest/deployment/systemd/)
+and [reverse proxies](https://zarr-gateway.readthedocs.io/en/latest/deployment/proxies/)
 the deployment, with the files in [contrib/](contrib).
 
 ## Demo behind nginx
@@ -505,14 +505,31 @@ See [demo/README.md](demo/README.md).
 - Without the token, files outside public prefixes all answer 401, whether
   they exist or not.
 
+## Installing
+
+```console
+pip install zarr-gateway                          # wheel with the binary
+docker pull ghcr.io/freva-org/zarr-gateway        # container image
+```
+
+Binaries for x86_64 and aarch64 Linux (glibc 2.28 and later) are on the
+[releases page](https://github.com/freva-org/zarr-gateway/releases), with a
+`nightly` pre-release built from `main`. A conda-forge recipe is in
+`contrib/conda/`. See
+[Installing](https://zarr-gateway.readthedocs.io/en/latest/#installing).
+
 ## Building
 
 ```console
 cargo build --release          # target/release/zarr-gateway, one executable
+just wheel                     # the Python wheel, as releases build it
+just image                     # the container image
 ```
 
 libhdf5 is compiled from source and linked statically (needs `cmake` and a C
-compiler); the binary only depends on the system libc. For a binary that runs
+compiler); the binary only depends on the system libc. To link a shared
+libhdf5 (1.14 or later) instead, as the conda package does, build with
+`--no-default-features` and point `HDF5_DIR` at its prefix. For a binary that runs
 on older systems (e.g. RHEL 8, glibc 2.28):
 
 ```console

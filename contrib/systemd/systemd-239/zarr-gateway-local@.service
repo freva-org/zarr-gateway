@@ -3,7 +3,7 @@
 # instance is named after. Like ../zarr-gateway-local@.service, without what
 # systemd 239 lacks (LoadCredential= and some sandboxing options); the
 # link key is read from /etc instead.
-# See https://antarcticrainforest.github.io/zarr-gateway/deployment/systemd/
+# See https://zarr-gateway.readthedocs.io/en/latest/deployment/systemd/
 #
 # The config and the link key are root-owned and readable by the user's
 # group only:
@@ -19,7 +19,7 @@
 
 [Unit]
 Description=zarr-gateway (local mode) for %i
-Documentation=https://antarcticrainforest.github.io/zarr-gateway/deployment/systemd/
+Documentation=https://zarr-gateway.readthedocs.io/en/latest/deployment/systemd/
 After=network-online.target remote-fs.target nss-user-lookup.target
 Wants=network-online.target
 

@@ -6,6 +6,14 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[features]
+default = ["static-hdf5"]
+# Build HDF5 (and zlib) from source into the binary. Without it, a shared
+# libhdf5 is linked, found through HDF5_DIR or pkg-config (conda-forge).
+static-hdf5 = ["hdf5/static", "hdf5/zlib"]
 
 [dependencies]
 zarr-gateway-core.workspace = true

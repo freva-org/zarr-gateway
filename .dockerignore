@@ -7,3 +7,5 @@ demo/data/
 tests/conformance/fixtures/
 bench/data/
 **/__pycache__/
+site/
+.venv-docs/

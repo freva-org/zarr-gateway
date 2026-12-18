@@ -8,4 +8,5 @@ result
 /demo/data/
 /demo/.env
 /site/
+/dist/
 /.venv-docs/

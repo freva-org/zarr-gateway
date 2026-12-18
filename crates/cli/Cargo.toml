@@ -6,10 +6,18 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
 
 [[bin]]
 name = "zarr-gateway"
 path = "src/main.rs"
+
+[features]
+default = ["static-hdf5"]
+# HDF5 built into the binary (wheels, release binaries, the container).
+# `--no-default-features` links a shared libhdf5 instead (conda-forge).
+static-hdf5 = ["zarr-gateway-formats/static-hdf5"]
 
 [dependencies]
 zarr-gateway-core.workspace = true

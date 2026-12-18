@@ -1,13 +1,14 @@
 # Docs of zarr-gateway: `just docs` builds them into site/, `just docs-serve`
-# serves them with live reload. CI publishes them to GitHub Pages.
+# serves them with live reload. Read the Docs builds and publishes them
+# (.readthedocs.yaml).
 # https://zensical.org/docs/setup/basics/
 
 [project]
 site_name = "zarr-gateway"
 site_description = "netCDF, HDF5 and GRIB files as Zarr, on demand"
-site_url = "https://antarcticrainforest.github.io/zarr-gateway/"
-repo_url = "https://github.com/antarcticrainforest/zarr-gateway"
-repo_name = "antarcticrainforest/zarr-gateway"
+site_url = "https://zarr-gateway.readthedocs.io/en/latest/"
+repo_url = "https://github.com/freva-org/zarr-gateway"
+repo_name = "freva-org/zarr-gateway"
 edit_uri = "edit/main/docs/"
 docs_dir = "docs"
 site_dir = "site"
@@ -17,7 +18,9 @@ nav = [
   { "Deployment" = [
     { "systemd" = "deployment/systemd.md" },
     { "Reverse proxies" = "deployment/proxies.md" },
+    { "Container and Kubernetes" = "deployment/container.md" },
   ] },
+  { "Releasing" = "releasing.md" },
 ]
 
 [project.theme]

@@ -33,6 +33,16 @@ dist:
     cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.28
     @echo "-> target/x86_64-unknown-linux-gnu/release/zarr-gateway"
 
+# Python wheel with the binary in dist/, as the release builds it (needs maturin)
+[group('build')]
+wheel:
+    maturin build --release --out dist
+
+# Container image zarr-gateway:dev, built from source
+[group('build')]
+image:
+    docker build -t zarr-gateway:dev .
+
 # Type-check all crates and tests without producing binaries
 [group('build')]
 check:

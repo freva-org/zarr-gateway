@@ -1,0 +1,95 @@
+name: Release
+
+# Push a tag vX.Y.Z matching Cargo.toml's version (docs/releasing.md).
+# Runs the full CI, builds, then publishes the GitHub release, PyPI and
+# the container image. A tag with a pre-release part (v0.2.0-rc.1) makes
+# a GitHub pre-release and leaves the image's latest tag alone.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Tag matches Cargo.toml
+        run: |
+          want=v$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "zarr-gateway") | .version')
+          if [ "$GITHUB_REF_NAME" != "$want" ]; then
+            echo "::error::tag $GITHUB_REF_NAME, but Cargo.toml says $want"
+            exit 1
+          fi
+
+  ci:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: version
+    uses: ./.github/workflows/build.yml
+
+  github:
+    needs: [ci, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+      - name: Checksums
+        run: cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          flags=""
+          case "$GITHUB_REF_NAME" in *-*) flags=--prerelease ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag \
+            --title "zarr-gateway ${GITHUB_REF_NAME#v}" --generate-notes $flags
+
+  pypi:
+    needs: github
+    runs-on: ubuntu-latest
+    # Settings > Environments > pypi; add required reviewers to approve
+    # each upload. PyPI trusts this repo, workflow and environment
+    # (trusted publishing), so no token is stored.
+    environment:
+      name: pypi
+      url: https://pypi.org/p/zarr-gateway
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+      - name: Only wheels and the sdist
+        run: rm dist/zarr-gateway-*-linux-gnu.tar.gz && ls dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  image:
+    needs: github
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker.yml
+    with:
+      tags: |
+        type=semver,pattern={{version}}
+        type=semver,pattern={{major}}.{{minor}}

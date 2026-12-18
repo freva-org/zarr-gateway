@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call: # release.yml runs the whole suite before it publishes
 
 env:
   CARGO_TERM_COLOR: always
@@ -58,7 +59,7 @@ jobs:
           ZG_BIN=$PWD/bin/zarr-gateway PATH=/usr/sbin:$PATH pytest tests/conformance -q -rs
       - name: Root mode (as root, reading as the runner's user and nobody)
         run: |
-          sudo env "PATH=$PATH" ZG_BIN=$PWD/bin/zarr-gateway ZG_TEST_USER=$USER \
+          sudo env "PATH=$PATH" "ZG_BIN=$PWD/bin/zarr-gateway" "ZG_TEST_USER=$USER" \
             python -m pytest tests/conformance/test_root.py -q -rs -p no:cacheprovider
       - name: Latency benchmark
         run: |
@@ -78,22 +79,3 @@ jobs:
         run: |
           pip install -r docs/requirements.txt
           zensical build --clean
-      - uses: actions/upload-pages-artifact@v3
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        with:
-          path: site
-
-  pages:
-    # Needs Settings > Pages > Source: GitHub Actions.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [docs, conformance]
-    runs-on: ubuntu-latest
-    permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
-    steps:
-      - id: deploy
-        uses: actions/deploy-pages@v4
